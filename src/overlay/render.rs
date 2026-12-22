@@ -14,6 +14,8 @@ use crate::i18n::{I18nCatalog, MsgKey};
 const INK: Color = Color::rgb(244, 241, 234);
 const MUTED: Color = Color::rgb(194, 191, 184);
 const ACCENT: Color = Color::rgb(217, 78, 40);
+/// On system glass, matching the pointer and glow in macos/stage.m.
+pub(super) const ORANGE: Color = Color::rgb(255, 107, 44);
 const GLASS_GLOW: Color = Color::rgb(125, 211, 252);
 const GLASS_LINE: Color = Color::rgb(240, 249, 255);
 const SOFT_SHADOW: Color = Color::rgb(15, 23, 42);
@@ -29,14 +31,15 @@ pub(super) fn font_system() -> FontSystem {
         std::sync::OnceLock::new();
     let (locale, db) = FONTS.get_or_init(|| {
         let (locale, mut db) = FontSystem::new().into_locale_and_db();
-        let families = if cfg!(target_os = "windows") {
-            ["Segoe UI", "Arial"]
+        let families: &[&str] = if cfg!(target_os = "windows") {
+            &["Segoe UI", "Arial"]
         } else if cfg!(target_os = "macos") {
-            [".AppleSystemUIFont", "Helvetica Neue"]
+            // San Francisco goes by the first two names in its own file.
+            &[".SF NS", "System Font", "Helvetica Neue"]
         } else {
-            ["Noto Sans", "DejaVu Sans"]
+            &["Noto Sans", "DejaVu Sans"]
         };
-        for name in families {
+        for &name in families {
             if db
                 .faces()
                 .any(|f| f.families.iter().any(|(family, _)| family == name))
@@ -84,6 +87,21 @@ pub(super) fn face(pixels: &mut Pixmap, radius_px: u32, s: f32, opacity: u8) {
     fill(pixels, &inner, Color::rgba(20, 21, 24, opacity));
 }
 
+/// Darkens system glass enough for light text over a white window. The glass
+/// keeps its bright rim.
+pub(super) fn scrim(pixels: &mut Pixmap, radius_px: u32, s: f32) {
+    let edge = s.round().max(1.) as u32;
+    let b = Rect {
+        x: 0,
+        y: 0,
+        width: pixels.width(),
+        height: pixels.height(),
+    };
+    if let Some(path) = rounded(inset(b, edge, edge), radius_px.saturating_sub(edge) as f32) {
+        fill(pixels, &path, Color::rgba(18, 18, 20, 165));
+    }
+}
+
 pub(super) fn label_size(
     fonts: &mut FontSystem,
     text: &str,
@@ -124,6 +142,8 @@ pub(super) struct Renderer {
     cache: SwashCache,
     pub(super) displays: Vec<crate::desktop::MonitorInfo>,
     recording_type: Option<RecordingType>,
+    /// The surface supplies the Pill's face, the agent's pointer and its clicks.
+    pub(super) glass: bool,
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -377,6 +397,7 @@ impl Renderer {
             cache: SwashCache::new(),
             displays: vec![],
             recording_type: None,
+            glass: false,
         }
     }
 
@@ -681,6 +702,7 @@ impl Renderer {
             pixels: canvas,
             damage: vec![],
             scale,
+            tint: ACCENT,
         };
         let mut occupied = Vec::new();
         for step in steps {
@@ -932,12 +954,18 @@ impl Renderer {
         let c = I18nCatalog::new(layout.locale);
         let mut p = raster(layout.bounds)?;
         let radius = layout.radius();
-        face(
-            &mut p,
-            radius,
-            s,
-            if layout.card.is_some() { 250 } else { 240 },
-        );
+        let glass = self.glass && layout.card.is_none();
+        let accent = if glass { ORANGE } else { ACCENT };
+        if glass {
+            scrim(&mut p, radius, s);
+        } else {
+            face(
+                &mut p,
+                radius,
+                s,
+                if layout.card.is_some() { 250 } else { 240 },
+            );
+        }
         if let Some(card) = &layout.card {
             let b = Rect {
                 x: 0,
@@ -1098,7 +1126,7 @@ impl Renderer {
                     for dx in [-5., 0., 5.] {
                         let h = if dx == 0. { 6. } else { 3. };
                         let color = if dx == 0. && !command.is_empty() {
-                            ACCENT
+                            accent
                         } else {
                             INK
                         };
@@ -1135,17 +1163,24 @@ impl Renderer {
                     StatusPausedShort
                 }
                 PillState::Running => {
-                    fill(
-                        &mut p,
-                        &PathBuilder::from_circle(x, y, 6. * s).unwrap(),
-                        ACCENT,
-                    );
-                    stroke(
-                        &mut p,
-                        &line_path((x - 2. * s, y), (x + 2. * s, y)).unwrap(),
-                        INK,
-                        2. * s,
-                    );
+                    if glass {
+                        for (radius, opacity) in [(9., 0.28), (5., 1.)] {
+                            let dot = PathBuilder::from_circle(x, y, radius * s).unwrap();
+                            fill(&mut p, &dot, alpha(accent, opacity));
+                        }
+                    } else {
+                        fill(
+                            &mut p,
+                            &PathBuilder::from_circle(x, y, 6. * s).unwrap(),
+                            ACCENT,
+                        );
+                        stroke(
+                            &mut p,
+                            &line_path((x - 2. * s, y), (x + 2. * s, y)).unwrap(),
+                            INK,
+                            2. * s,
+                        );
+                    }
                     match phase {
                         Some(HudPhase::Thinking) => PhaseThinking,
                         Some(HudPhase::Locating) => PhaseLocating,
@@ -1194,14 +1229,17 @@ impl Renderer {
             self.recording_mark(&mut p, layout, mark);
         }
         if let Some(b) = layout.stop {
+            if glass && let Some(button) = rounded(b, b.height as f32 / 2.) {
+                fill(&mut p, &button, Color::rgba(255, 255, 255, 34));
+            }
             let square = Rect {
-                x: b.x + px(8.) as i32,
+                x: b.x + px(if glass { 11. } else { 8. }) as i32,
                 y: b.y + (b.height.saturating_sub(px(10.)) / 2) as i32,
                 width: px(10.),
                 height: px(10.),
             };
             if let Some(path) = rounded(square, 2. * s) {
-                fill(&mut p, &path, ACCENT);
+                fill(&mut p, &path, accent);
             }
             let label = Rect {
                 x: b.x + px(26.) as i32,
@@ -1212,7 +1250,11 @@ impl Renderer {
                 &mut p,
                 label,
                 c.text(BtnStop),
-                Color::rgb(255, 182, 156),
+                if glass {
+                    INK
+                } else {
+                    Color::rgb(255, 182, 156)
+                },
                 (14. * s, Weight::SEMIBOLD, Align::Left),
                 false,
             );
@@ -1261,6 +1303,7 @@ struct Marks<'a> {
     pixels: &'a mut Pixmap,
     damage: Vec<Rect>,
     scale: f32,
+    tint: Color,
 }
 
 impl Marks<'_> {
@@ -1295,28 +1338,23 @@ impl Marks<'_> {
         if let Some(rect) = b {
             if let Some(path) = rounded(rect, 8. * s) {
                 self.mark(&path, 3.);
-                fill(self.pixels, &path, alpha(GLASS_GLOW, opacity * 0.08));
+                fill(self.pixels, &path, alpha(self.tint, opacity * 0.08));
                 stroke(
                     self.pixels,
                     &path,
                     alpha(SOFT_SHADOW, opacity * 0.18),
                     2.6 * s,
                 );
-                stroke(
-                    self.pixels,
-                    &path,
-                    alpha(GLASS_LINE, opacity * 0.85),
-                    1.4 * s,
-                );
+                let line = if self.tint == ORANGE {
+                    ORANGE
+                } else {
+                    GLASS_LINE
+                };
+                stroke(self.pixels, &path, alpha(line, opacity * 0.85), 1.4 * s);
             }
         } else if let Some(path) = PathBuilder::from_circle(x, y, 21.0 * s) {
             self.mark(&path, 4.);
-            stroke(
-                self.pixels,
-                &path,
-                alpha(GLASS_GLOW, opacity * 0.22),
-                4. * s,
-            );
+            stroke(self.pixels, &path, alpha(self.tint, opacity * 0.22), 4. * s);
             stroke(
                 self.pixels,
                 &path,
@@ -1348,10 +1386,12 @@ impl Renderer {
                 y.saturating_sub(workspace.y) as f32 + 0.5,
             )
         };
+        let tint = if self.glass { ORANGE } else { GLASS_GLOW };
         let mut marks = Marks {
             pixels,
             damage: vec![],
             scale: s,
+            tint,
         };
         if let Some(p) = cues.pointing {
             let (x, y) = point(p);
@@ -1360,7 +1400,7 @@ impl Renderer {
                 outline(marks.pixels, &ring);
             }
         }
-        // #7DD3FC. Taper by sample order even for a single burst of equal timestamps.
+        // Taper by sample order even for a single burst of equal timestamps.
         for (i, pair) in cues.trail.windows(2).enumerate() {
             let (x, y) = point(pair[0].0);
             let (u, v) = point(pair[1].0);
@@ -1373,7 +1413,7 @@ impl Renderer {
                 stroke(
                     marks.pixels,
                     &path,
-                    alpha(GLASS_GLOW, (0.2 + 0.6 * weight) * pair[0].1),
+                    alpha(tint, (0.2 + 0.6 * weight) * pair[0].1),
                     (1. + 4. * weight) * s,
                 );
             }
@@ -1382,7 +1422,7 @@ impl Renderer {
             let (x, y) = point(p);
             if let Some(dot) = PathBuilder::from_circle(x, y, 3. * s) {
                 marks.mark(&dot, 1.);
-                fill(marks.pixels, &dot, alpha(GLASS_GLOW, opacity));
+                fill(marks.pixels, &dot, alpha(tint, opacity));
             }
         }
         for &(from, to) in &cues.paths {
@@ -1391,7 +1431,7 @@ impl Renderer {
             if let Some(path) = arrow(point(from), point(to), s) {
                 marks.mark(&path, 3.);
                 stroke(marks.pixels, &path, alpha(COAL, 0.9), 4.5 * s);
-                stroke(marks.pixels, &path, alpha(GLASS_GLOW, 0.9), 2.5 * s);
+                stroke(marks.pixels, &path, alpha(tint, 0.9), 2.5 * s);
             }
         }
         if let Some((p, t)) = cues.landing {
@@ -1400,7 +1440,7 @@ impl Renderer {
             let (x, y) = point(p);
             if let Some(ring) = PathBuilder::from_circle(x, y, (8. + 24. * t) * s) {
                 marks.mark(&ring, 2.);
-                stroke(marks.pixels, &ring, alpha(GLASS_GLOW, 1. - t), 2. * s);
+                stroke(marks.pixels, &ring, alpha(tint, 1. - t), 2. * s);
             }
         }
         let mut occupied = Vec::new();
@@ -1412,12 +1452,15 @@ impl Renderer {
                 workspace,
                 p,
                 &index.to_string(),
-                GLASS_GLOW,
+                tint,
                 &mut occupied,
             );
         }
         marks.scale = s;
-        if let Some((target, opacity)) = cues.target {
+        // The agent's own pointer already marks a bare point.
+        if let Some((target, opacity)) = cues.target
+            && (!self.glass || target.bounds.is_some())
+        {
             let b = target.bounds.map(|r| Rect {
                 x: r.x.saturating_sub(workspace.x),
                 y: r.y.saturating_sub(workspace.y),
@@ -1434,9 +1477,11 @@ impl Renderer {
             if let Some(path) = path.finish() {
                 marks.mark(&path, 2.);
                 stroke(marks.pixels, &path, alpha(SOFT_SHADOW, 0.22), 2.4 * s);
-                stroke(marks.pixels, &path, alpha(GLASS_GLOW, 0.85), 1.5 * s);
+                stroke(marks.pixels, &path, alpha(tint, 0.85), 1.5 * s);
             }
-            marks.ring((u, v), 8., 1.);
+            if !self.glass {
+                marks.ring((u, v), 8., 1.);
+            }
         }
         if let Some((p, t)) = cues.ripple {
             marks.ring(point(p), 28. - 20. * (1. - t).powi(3), 1. - t);
@@ -1546,6 +1591,31 @@ mod tests {
                 })
             }));
         }
+    }
+
+    #[test]
+    fn glass_scrim_keeps_text_legible_over_a_white_window() {
+        let mut image = Pixmap::new(120, 44).unwrap();
+        scrim(&mut image, 22, 1.);
+        // The rim belongs to the glass.
+        assert_eq!(image.pixel(60, 0).unwrap().alpha(), 0);
+        let p = image.pixel(60, 22).unwrap();
+        let luminance = |rgb: [u8; 3]| {
+            let [r, g, b] = rgb.map(|v| {
+                let v = f32::from(v) / 255.;
+                if v <= 0.04045 {
+                    v / 12.92
+                } else {
+                    ((v + 0.055) / 1.055).powf(2.4)
+                }
+            });
+            0.2126 * r + 0.7152 * g + 0.0722 * b
+        };
+        // Ignore what the glass itself darkens.
+        let white = 255 - p.alpha();
+        let behind = luminance([p.red() + white, p.green() + white, p.blue() + white]);
+        let text = luminance([INK.r(), INK.g(), INK.b()]);
+        assert!((text + 0.05) / (behind + 0.05) >= 4.5);
     }
 
     #[test]

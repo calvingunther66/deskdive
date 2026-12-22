@@ -207,6 +207,12 @@ impl Surfaces for Panels {
             Ok(())
         })
     }
+    fn agent_click(&mut self, at: (i32, i32)) -> ResultOf<()> {
+        self.call(move |w| {
+            w.click(at);
+            Ok(())
+        })
+    }
     fn poll_interval(&self) -> Option<Duration> {
         None
     }

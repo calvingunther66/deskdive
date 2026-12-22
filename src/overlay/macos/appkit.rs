@@ -66,6 +66,17 @@ unsafe extern "C" {
     fn deskdive_input_focus(window: Id, editing: bool, discard: bool) -> bool;
 }
 
+// Implemented in stage.m. Frames and points are AppKit's, from the bottom left.
+unsafe extern "C" {
+    fn deskdive_stage_new(frame: CGRect, marker: i64) -> Id;
+    fn deskdive_stage_display(stage: Id, frame: CGRect);
+    fn deskdive_stage_control(stage: Id, cue: i32);
+    fn deskdive_stage_click(stage: Id, point: CGPoint);
+    fn deskdive_stage_free(stage: Id);
+    fn deskdive_glass_new() -> Id;
+    fn deskdive_glass_place(glass: Id, frame: CGRect, radius: f64);
+}
+
 fn sync_document(window: Id, editor: &Editor) {
     let (text, marked, selected) = editor.document();
     unsafe {
@@ -388,20 +399,36 @@ impl Panel {
         }
     }
 
-    fn place(&self, frame: CGRect, content: Id) {
+    fn place(&self, frame: CGRect, content: Id, glass: Option<Id>) {
         unsafe {
             msg!(self.0, c"setFrame:display:", (), CGRect => frame, ObjcBool => NO);
             if self.1 {
                 // Replacing the input view on a scale or anchor change would
                 // resign first responder and end the current conversion.
                 let view = msg!(self.0, c"contentView", Id);
-                let images = msg!(class(c"NSArray"), c"arrayWithObject:", Id, Id => content);
-                msg!(view, c"setSubviews:", (), Id => images);
+                msg!(view, c"setSubviews:", (), Id => layers(glass, content));
+            } else if glass.is_some() {
+                let view = msg!(msg!(class(c"NSView"), c"alloc", Id), c"initWithFrame:", Id,
+                    CGRect => rect(0., 0., frame.size.width, frame.size.height));
+                msg!(view, c"autorelease", Id);
+                msg!(view, c"setSubviews:", (), Id => layers(glass, content));
+                msg!(self.0, c"setContentView:", (), Id => view);
             } else {
                 msg!(self.0, c"setContentView:", (), Id => content);
             }
             msg!(self.0, c"display", ());
         }
+    }
+}
+
+/// Back to front.
+fn layers(glass: Option<Id>, content: Id) -> Id {
+    unsafe {
+        let views = msg!(class(c"NSMutableArray"), c"array", Id);
+        for view in glass.into_iter().chain([content]) {
+            msg!(views, c"addObject:", (), Id => view);
+        }
+        views
     }
 }
 
@@ -445,34 +472,32 @@ fn require(value: Id, name: &str) -> Result<Id, OverlayError> {
     }
 }
 
-/// A frame around one display. The canvas window already ignores the mouse and
-/// stays out of DeskDive's own captures.
-fn control_border(frame: CGRect) -> Result<Id, OverlayError> {
-    const WIDTH: f64 = 6.;
-    unsafe {
-        let edge = |frame: CGRect, width: f64, (r, g, b): (f64, f64, f64)| {
-            let view =
-                msg!(msg!(class(c"NSView"), c"alloc", Id), c"initWithFrame:", Id, CGRect => frame);
-            require(msg!(view, c"autorelease", Id), "Control border")?;
-            msg!(view, c"setWantsLayer:", (), ObjcBool => YES);
-            let layer = require(msg!(view, c"layer", Id), "Control border layer")?;
-            let color = msg!(class(c"NSColor"), c"colorWithSRGBRed:green:blue:alpha:", Id,
-                f64 => r / 255., f64 => g / 255., f64 => b / 255., f64 => 1.);
-            msg!(layer, c"setBorderWidth:", (), f64 => width);
-            msg!(layer, c"setBorderColor:", (), Id => msg!(color, c"CGColor", Id));
-            Ok::<_, OverlayError>(view)
-        };
-        let size = frame.size;
-        let outer = edge(frame, WIDTH, (217., 78., 40.))?;
-        // The dark line keeps the frame visible on an orange desktop.
-        let inner = rect(
-            WIDTH,
-            WIDTH,
-            size.width - 2. * WIDTH,
-            size.height - 2. * WIDTH,
-        );
-        msg!(outer, c"addSubview:", (), Id => edge(inner, 2., (24., 24., 27.))?);
-        Ok(outer)
+/// The glow around each display and the agent's own pointer. The canvas window
+/// that holds them ignores the mouse and stays out of DeskDive's own captures.
+/// Dropping it gives the system cursor back.
+struct Stage(Id);
+
+impl Drop for Stage {
+    fn drop(&mut self) {
+        unsafe { deskdive_stage_free(self.0) };
+    }
+}
+
+/// System glass behind a surface's bitmap.
+struct Glass(Id);
+
+impl Glass {
+    fn new() -> Result<Self, OverlayError> {
+        unsafe {
+            let view = require(deskdive_glass_new(), "NSGlassEffectView")?;
+            Ok(Self(msg!(view, c"retain", Id)))
+        }
+    }
+}
+
+impl Drop for Glass {
+    fn drop(&mut self) {
+        unsafe { msg!(self.0, c"release", ()) };
     }
 }
 
@@ -559,6 +584,9 @@ struct Surface {
     bitmap: Option<Bitmap>,
     input: Option<InputShape>,
     ignoring: bool,
+    /// Show glass behind the bitmap from the next draw on.
+    frosted: bool,
+    glass: Option<Glass>,
 }
 impl Surface {
     fn hover(&mut self, cursor: Option<CGPoint>, dragging: bool) {
@@ -601,6 +629,8 @@ impl Surface {
             bitmap: None,
             input: None,
             ignoring: false,
+            frosted: true,
+            glass: None,
         })
     }
     fn draw(
@@ -646,12 +676,33 @@ impl Surface {
         };
         let moved = self
             .placement
-            .is_none_or(|old| old.viewport != viewport || old.scale != scale);
+            .is_none_or(|old| old.viewport != viewport || old.scale != scale)
+            || self.frosted != self.glass.is_some();
         if moved {
             let bitmap = Bitmap::new(crop, rect(0., 0., frame.size.width, frame.size.height))?;
             bitmap.upload(area, pixels)?;
             tracking(bitmap.view)?;
-            self.window.place(frame, bitmap.view);
+            if !self.frosted {
+                self.glass = None;
+            } else if self.glass.is_none() {
+                self.glass = Some(Glass::new()?);
+            }
+            let glass = self.glass.as_ref().map(|glass| {
+                // The whole face, including any part the display edge crops.
+                let below = f64::from(requested.height) - f64::from(crop.y);
+                let face = rect(
+                    -f64::from(crop.x) / scale,
+                    frame.size.height - below / scale,
+                    f64::from(requested.width) / scale,
+                    f64::from(requested.height) / scale,
+                );
+                let radius = input.map_or(face.size.height / 2., |shape| {
+                    f64::from(shape.radius_px) / scale
+                });
+                unsafe { deskdive_glass_place(glass.0, face, radius) };
+                glass.0
+            });
+            self.window.place(frame, bitmap.view, glass);
             self.bitmap = Some(bitmap);
         } else if dirty && let Some(bitmap) = &self.bitmap {
             // Keep the tracking area stable through pulses and hover repaints.
@@ -701,9 +752,12 @@ impl Panel {
 pub(super) struct Windows {
     canvas: Panel,
     tiles: Vec<Bitmap>,
-    /// One per display, retained by the canvas content view.
-    borders: Vec<Id>,
+    stage: Option<Stage>,
+    screens: Vec<Screen>,
+    /// Left and bottom edges of the canvas in global points.
+    origin: (f64, f64),
     control: (ControlCue, bool),
+    raised: bool,
     pill: Surface,
     panel: Surface,
     pointer: Pointer,
@@ -728,8 +782,11 @@ impl Windows {
         Ok(Self {
             canvas: Panel::new(true, false)?,
             tiles: vec![],
-            borders: vec![],
+            stage: None,
+            screens: vec![],
+            origin: (0., 0.),
             control: Default::default(),
+            raised: false,
             pill,
             editor,
             panel: Surface::new(false)?,
@@ -746,17 +803,43 @@ impl Windows {
     }
     pub(super) fn set_control(&mut self, cue: ControlCue, border: bool) {
         self.control = (cue, border);
-        self.show_borders();
+        self.sync_stage();
         NativeOverlay::mark_status_items(cue != ControlCue::Off);
     }
 
-    fn show_borders(&self) {
-        let (cue, border) = self.control;
-        for &view in &self.borders {
-            unsafe {
-                msg!(view, c"setAlphaValue:", (), f64 => if cue == ControlCue::Held { 0.45 } else { 1. });
-                msg!(view, c"setHidden:", (), ObjcBool => if border && cue != ControlCue::Off { NO } else { YES });
+    fn sync_stage(&mut self) {
+        let cue = match self.control {
+            (cue, true) if self.visible => cue,
+            _ => ControlCue::Off,
+        };
+        if let Some(stage) = &self.stage {
+            unsafe { deskdive_stage_control(stage.0, cue as i32) };
+        }
+        // The agent's pointer replaces the system cursor, so it has to stay
+        // above the menus it opens. A card that asks for a decision goes on top.
+        let raised = cue != ControlCue::Off && self.face != FaceKind::Trusted;
+        if self.raised != raised {
+            self.raised = raised;
+            // One above NSPopUpMenuWindowLevel, or back to NSStatusWindowLevel.
+            let level = if raised { 102 } else { 25 };
+            unsafe { msg!(self.canvas.0, c"setLevel:", (), isize => level) };
+            // Changing level also brings the canvas to the front of it.
+            for surface in [&self.pill, &self.panel] {
+                if !raised && surface.ordered {
+                    surface.window.order(true);
+                }
             }
+        }
+    }
+
+    /// Global pixels, as the cue reports them.
+    pub(super) fn click(&self, (x, y): (i32, i32)) {
+        if let Some(stage) = &self.stage
+            && let Some(screen) = self.screens.iter().find(|s| s.pixels.contains(x, y))
+        {
+            let at = screen.to_point(x, y);
+            let local = CGPoint::new(at.x - self.origin.0, self.origin.1 - at.y);
+            unsafe { deskdive_stage_click(stage.0, local) };
         }
     }
 
@@ -806,11 +889,15 @@ impl Windows {
                 bottom - y,
             );
             let mut tiles = Vec::new();
-            let mut borders = Vec::new();
+            let stage;
             unsafe {
                 let content = msg!(msg!(class(c"NSView"), c"alloc", Id), c"initWithFrame:", Id,
                     CGRect => rect(0., 0., right-x, bottom-y));
                 require(msg!(content, c"autorelease", Id), "Canvas view")?;
+                stage = Stage(require(
+                    deskdive_stage_new(rect(0., 0., right - x, bottom - y), marker()),
+                    "Control stage",
+                )?);
                 for s in &f.screens {
                     let crop = Rect {
                         x: s.pixels.x - f.workspace.x,
@@ -831,15 +918,18 @@ impl Windows {
                     tile.upload(f.patches[0].0, &f.patches[0].1)?;
                     msg!(content, c"addSubview:", (), Id => tile.view);
                     tiles.push(tile);
-                    let border = control_border(local)?;
-                    msg!(content, c"addSubview:", (), Id => border);
-                    borders.push(border);
+                    deskdive_stage_display(stage.0, local);
                 }
-                self.canvas.place(frame, content);
+                msg!(content, c"addSubview:", (), Id => stage.0);
+                self.canvas.place(frame, content, None);
             }
             self.tiles = tiles;
-            self.borders = borders;
-            self.show_borders();
+            self.screens.clone_from(&f.screens);
+            self.origin = (x, bottom);
+            // The old stage goes first, so it cannot undo what the new one hides.
+            self.stage = None;
+            self.stage = Some(stage);
+            self.sync_stage();
         } else {
             for (area, pixels) in &f.patches {
                 for tile in &self.tiles {
@@ -853,6 +943,8 @@ impl Windows {
     pub(super) fn draw(&mut self, f: Frame) -> Result<(), OverlayError> {
         self.canvas(&f)?;
         let height = f.screens[0].points.size.height;
+        // A card that asks for a decision keeps its opaque face.
+        self.pill.frosted = f.face == FaceKind::Pill;
         self.pill.draw(
             &f.pill,
             f.pill_bounds,
@@ -871,6 +963,7 @@ impl Windows {
             unsafe { deskdive_input_anchor(self.pill.window.0, rect(x, y, width, height)) };
         }
         self.face = f.face;
+        self.sync_stage();
         self.pointer.region = f.pill_input.map(|s| s.rect);
         if let Some((pixels, bounds)) = f.panel {
             self.panel.draw(
@@ -945,6 +1038,7 @@ impl Windows {
         self.canvas.order(visible);
         self.pill.order(visible);
         self.panel.order(visible);
+        self.sync_stage();
         if visible {
             self.publish();
             if self.editing {

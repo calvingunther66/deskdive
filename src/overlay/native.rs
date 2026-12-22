@@ -594,11 +594,16 @@ impl<S: Surfaces> Hud<S> {
     }
 
     fn with_options(windows: S, events: Events, options: HudOptions, shared: Shared) -> Self {
+        let glass = windows.shows_control();
+        let mut renderer = Renderer::new();
+        renderer.glass = glass;
+        let mut chrome = Chrome::default();
+        chrome.panel.glass = glass;
         Self {
-            chrome: Chrome::default(),
+            chrome,
             windows,
             events,
-            renderer: Renderer::new(),
+            renderer,
             scene: None,
             workspace: Rect {
                 x: 0,
@@ -1142,6 +1147,14 @@ impl<S: Surfaces> Hud<S> {
                     true
                 }
                 HudCueKind::Phase(_) | HudCueKind::ActionFinished => true,
+                HudCueKind::Click { at } if self.windows.shows_control() => {
+                    if scene.pill == PillState::Running
+                        && let Err(error) = self.windows.agent_click(*at)
+                    {
+                        tracing::debug!(%error, "Click feedback");
+                    }
+                    continue;
+                }
                 _ => false,
             };
             self.animation.accept(

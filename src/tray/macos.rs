@@ -24,7 +24,7 @@ fn helmet_at(size: usize) -> Vec<u8> {
 /// The helmet in white on a solid badge, for while the agent has the desktop.
 /// Not a template, so the status bar keeps the color.
 fn badge_at(size: usize) -> Vec<u8> {
-    const ACCENT: [f64; 3] = [217., 78., 40.];
+    const ACCENT: [f64; 3] = [255., 107., 44.];
     let mut pixels = helmet_at(size);
     let (half, radius) = (size as f64 / 2., size as f64 / 4.);
     for (i, pixel) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
@@ -72,8 +72,8 @@ mod tests {
         let pixels = super::badge_at(36);
         let at = |x: usize, y: usize| &pixels[(y * 36 + x) * 4..][..4];
         assert_eq!(at(18, 5), [255; 4]);
-        assert_eq!(at(18, 19), [217, 78, 40, 255]);
-        assert_eq!(at(0, 18), [217, 78, 40, 255]);
+        assert_eq!(at(18, 19), [255, 107, 44, 255]);
+        assert_eq!(at(0, 18), [255, 107, 44, 255]);
         assert_eq!(at(0, 0)[3], 0);
         assert!(
             pixels

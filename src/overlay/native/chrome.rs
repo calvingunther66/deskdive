@@ -20,7 +20,7 @@ pub(in crate::overlay) struct Chrome {
     pub model: QuickPanel,
     pub view: Option<panel::PanelView>,
     pub panel_gen: u64,
-    panel: panel::Popover,
+    pub panel: panel::Popover,
     hover_changed: bool,
     pub motion: Motion,
     helmet: Helmet,
