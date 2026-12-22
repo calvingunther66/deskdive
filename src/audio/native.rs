@@ -28,14 +28,24 @@ pub(super) struct CpalAudio {
     output: Mutex<Output>,
     tap: Option<Arc<AudioTap>>,
     voice_state: Arc<Mutex<VoiceDeviceState>>,
+    #[cfg(target_os = "macos")]
+    input: Option<String>,
 }
 
 impl CpalAudio {
+    #[cfg(target_os = "macos")]
+    pub(super) fn from_input(name: &str) -> Self {
+        Self {
+            input: Some(name.to_lowercase()),
+            ..Self::default()
+        }
+    }
+
     pub(super) fn with_tap(tap: Option<Arc<AudioTap>>) -> Self {
         Self {
             output: Mutex::default(),
             tap,
-            voice_state: Arc::default(),
+            ..Self::default()
         }
     }
 }
@@ -104,9 +114,11 @@ impl AudioBackend for CpalAudio {
         #[cfg(target_os = "windows")]
         tokio::spawn(wasapi::capture(tx, tap, self.voice_state.clone()));
         #[cfg(target_os = "macos")]
+        let name = self.input.clone();
+        #[cfg(target_os = "macos")]
         tokio::spawn(async move {
             let (events, mut errors) = mpsc::channel(1);
-            let error = match microphone(tx.clone(), events, tap) {
+            let error = match microphone(tx.clone(), events, tap, name.as_deref()) {
                 Err(error) => unavailable(error),
                 Ok(_stream) => tokio::select! {
                     _ = tx.closed() => return,
@@ -235,10 +247,21 @@ fn microphone(
     events: mpsc::Sender<CaptureEvent>,
     tap: Option<Arc<AudioTap>>,
     #[cfg(target_os = "windows")] stalled: bool,
+    #[cfg(target_os = "macos")] name: Option<&str>,
 ) -> Result<Stream, cpal::Error> {
-    let device = cpal::default_host()
-        .default_input_device()
-        .ok_or(cpal::ErrorKind::DeviceNotAvailable)?;
+    let host = cpal::default_host();
+    #[cfg(target_os = "macos")]
+    let device = match name {
+        Some(name) => host.input_devices()?.find(|device| {
+            device
+                .description()
+                .is_ok_and(|d| d.name().to_lowercase().contains(name))
+        }),
+        None => host.default_input_device(),
+    };
+    #[cfg(target_os = "windows")]
+    let device = host.default_input_device();
+    let device = device.ok_or(cpal::ErrorKind::DeviceNotAvailable)?;
     let open = |supported| {
         let stream = build_stream!(
             input,

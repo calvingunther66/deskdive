@@ -198,6 +198,15 @@ impl Drop for Panels {
 
 #[cfg(target_os = "macos")]
 impl Surfaces for Panels {
+    fn shows_control(&self) -> bool {
+        true
+    }
+    fn set_control(&mut self, cue: ControlCue, border: bool) -> ResultOf<()> {
+        self.call(move |w| {
+            w.set_control(cue, border);
+            Ok(())
+        })
+    }
     fn poll_interval(&self) -> Option<Duration> {
         None
     }

@@ -10,13 +10,38 @@ DeskDive ships prebuilt archives for macOS Apple Silicon (`aarch64-apple-darwin`
   ```
 - **Screen Recording and Accessibility**: macOS prompts separately for Screen Recording (display capture) and Accessibility (pointer and keyboard control). After enabling DeskDive in System Settings -> Privacy & Security, quit and reopen your terminal or coding agent host so the updated permissions apply.
 - **Notch, safe-area HUD, and menu bar tray**: DeskDive reads `NSScreen.safeAreaInsets` and AppKit `visibleFrame` automatically to keep the pill, popover, and bottom-right companion inside the usable display area. You can add extra top padding with `--hud-top-offset <PX>`. Left-clicking the monochrome template `NSStatusBar` icon opens Quick Controls; right-clicking opens the native menu.
+- **Who has control**: While the agent acts, every display gets an orange border and the menu bar helmet turns into an orange badge. The border dims between steps, when the agent may act again, and clears after 10 seconds without a step. It clears at once when you take over, pause or stop. The border stays out of DeskDive's own screenshots; `tray-only` shows just the badge, and `--headless` shows neither.
 - **Headless runs (`--headless`)**: `deskdive run --headless`, `deskdive mcp --headless`, and `deskdive mcp --print-config` skip AppKit initialization when you do not need the floating HUD.
 
 ## Display capture (`ScreenCaptureKit` and Quartz fallback)
 
 - Prebuilt release archives and source builds use `ScreenCaptureKit` (`SCScreenshotManager`) on macOS 14 and later with verified HUD window exclusion, and fall back to Quartz on older macOS releases.
+- `ScreenCaptureKit` delivers sRGB, so wide-gamut displays need no CPU color conversion. Captures are still taken at full resolution and reduced by DeskDive: letting `ScreenCaptureKit` scale them aliases small text.
+- Host and MCP screenshots use the system JPEG encoder (ImageIO), falling back to the portable one.
 - Build from source with the macOS 14 SDK or newer. The Objective-C bridge (`build.rs`) defaults to an `11.0` deployment target, matching the release workflow.
 - If you override `MACOSX_DEPLOYMENT_TARGET`, keep it below `14.0` to retain the runtime Quartz fallback on older systems.
+
+## Talking to a coding agent
+
+`deskdive listen` transcribes the microphone and prints one line for each thing you say to the agent:
+
+- Say "hey Claude", then talk. The conversation stays open for 60 seconds after each sentence (`--window`), then needs the phrase again (`--wake`). Say "stop listening" to end.
+- Speech outside a conversation is dropped and never printed. `--everything` prints it all, including other people and loudspeakers.
+- `--microphone macbook` uses the first input with that in its name instead of the system input. AirPods that are not being worn send only silence.
+- Transcription runs on this Mac with the macOS 26 speech model. DeskDive stores no audio and sends none; the printed lines go wherever your agent sends its input. The first run asks for microphone access for your terminal.
+
+In Claude Code, type: `Monitor "deskdive listen". Each line is me speaking.` The agent then receives each line as it is spoken. A monitor lasts up to 30 minutes, so ask the agent to restart it when it ends. Spoken lines are not typed messages: anyone who says the wake phrase is heard, so keep approvals for risky actions typed.
+
+`listen` is left out of builds made with an SDK older than macOS 26.
+
+## Window focus
+
+`focus_window` accepts a window ID, an application name, or a window title, in that order:
+
+- An ID or title raises that exact window through Accessibility, then checks that it became the foreground window. Windows that cannot be told apart are refused rather than guessed.
+- An application name selects its front window. Applications with no window on the visible Spaces (hidden, minimized, or on another Space) go through `open -a`.
+- Titles are used only when no application has that name. If a window's title is also an application's name, pass its ID.
+- Titles need Screen Recording permission. A window of an application whose name requires local confirmation, such as Terminal, cannot be focused by title or ID.
 
 ## Focused text-entry checks and IME (`v0.4.2`)
 

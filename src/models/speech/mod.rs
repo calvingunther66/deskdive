@@ -1,3 +1,5 @@
+#[cfg(target_os = "macos")]
+pub mod apple;
 mod eot;
 mod keyword;
 mod openai;

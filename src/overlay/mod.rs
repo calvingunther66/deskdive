@@ -303,7 +303,25 @@ struct DrawUpdate<'a> {
     pub panel_input: Option<InputShape>,
 }
 
+/// Who is driving, for a person glancing at the screen.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ControlCue {
+    /// The person has the desktop.
+    #[default]
+    Off,
+    /// Between steps. The agent may act again without warning.
+    Held,
+    Active,
+}
+
 trait Surfaces {
+    /// Surfaces that answer true receive `set_control` and its timed wakeups.
+    fn shows_control(&self) -> bool {
+        false
+    }
+    fn set_control(&mut self, _cue: ControlCue, _border: bool) -> ResultOf<()> {
+        Ok(())
+    }
     #[allow(dead_code)]
     fn poll_interval(&self) -> Option<std::time::Duration> {
         Some(std::time::Duration::from_millis(16))

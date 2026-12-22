@@ -51,9 +51,17 @@ struct TestSurfaces {
     canvas: Option<Pixmap>,
     pill_bounds: Option<Rect>,
     canvas_reset: bool,
+    control: Option<(ControlCue, bool)>,
 }
 
 impl Surfaces for TestSurfaces {
+    fn shows_control(&self) -> bool {
+        self.control.is_some()
+    }
+    fn set_control(&mut self, cue: ControlCue, border: bool) -> ResultOf<()> {
+        self.control = Some((cue, border));
+        Ok(())
+    }
     fn clean_recording(&self) -> bool {
         self.clean_recording
     }
@@ -158,6 +166,40 @@ impl Surfaces for TestSurfaces {
     }
     fn poll(&mut self) -> ResultOf<Vec<UiInput>> {
         Ok(std::mem::take(&mut self.inputs))
+    }
+}
+
+#[test]
+fn control_cue_outlives_quick_steps_and_ends_at_once_on_takeover() {
+    let mut hud = Hud::new(
+        TestSurfaces {
+            control: Some(Default::default()),
+            ..Default::default()
+        },
+        Events::default(),
+    );
+    hud.present(scene(PillState::Ready), true).unwrap();
+    assert_eq!(hud.windows.control, Some((ControlCue::Off, true)));
+    hud.present(scene(PillState::Running), true).unwrap();
+    assert_eq!(hud.windows.control, Some((ControlCue::Active, true)));
+
+    // Steps settle to Ready immediately. The border must not flash with them.
+    hud.present(scene(PillState::Ready), true).unwrap();
+    let ended = hud.step_ended.unwrap();
+    assert_eq!(hud.windows.control, Some((ControlCue::Active, true)));
+    assert!(hud.wait_duration(ended).unwrap() <= CONTROL_BRIGHT);
+    hud.sync_control(ended + CONTROL_BRIGHT).unwrap();
+    assert_eq!(hud.windows.control, Some((ControlCue::Held, true)));
+    hud.sync_control(ended + CONTROL_HOLD).unwrap();
+    assert_eq!(hud.windows.control, Some((ControlCue::Off, true)));
+    assert!(hud.step_ended.is_none());
+
+    for taken in [PillState::Paused, PillState::Editing, PillState::Terminated] {
+        hud.present(scene(PillState::Running), true).unwrap();
+        hud.present(scene(taken), true).unwrap();
+        assert_eq!(hud.windows.control, Some((ControlCue::Off, true)));
+        hud.present(scene(PillState::Ready), true).unwrap();
+        assert_eq!(hud.windows.control, Some((ControlCue::Off, true)));
     }
 }
 

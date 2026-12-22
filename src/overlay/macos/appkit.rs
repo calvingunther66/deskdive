@@ -445,6 +445,37 @@ fn require(value: Id, name: &str) -> Result<Id, OverlayError> {
     }
 }
 
+/// A frame around one display. The canvas window already ignores the mouse and
+/// stays out of DeskDive's own captures.
+fn control_border(frame: CGRect) -> Result<Id, OverlayError> {
+    const WIDTH: f64 = 6.;
+    unsafe {
+        let edge = |frame: CGRect, width: f64, (r, g, b): (f64, f64, f64)| {
+            let view =
+                msg!(msg!(class(c"NSView"), c"alloc", Id), c"initWithFrame:", Id, CGRect => frame);
+            require(msg!(view, c"autorelease", Id), "Control border")?;
+            msg!(view, c"setWantsLayer:", (), ObjcBool => YES);
+            let layer = require(msg!(view, c"layer", Id), "Control border layer")?;
+            let color = msg!(class(c"NSColor"), c"colorWithSRGBRed:green:blue:alpha:", Id,
+                f64 => r / 255., f64 => g / 255., f64 => b / 255., f64 => 1.);
+            msg!(layer, c"setBorderWidth:", (), f64 => width);
+            msg!(layer, c"setBorderColor:", (), Id => msg!(color, c"CGColor", Id));
+            Ok::<_, OverlayError>(view)
+        };
+        let size = frame.size;
+        let outer = edge(frame, WIDTH, (217., 78., 40.))?;
+        // The dark line keeps the frame visible on an orange desktop.
+        let inner = rect(
+            WIDTH,
+            WIDTH,
+            size.width - 2. * WIDTH,
+            size.height - 2. * WIDTH,
+        );
+        msg!(outer, c"addSubview:", (), Id => edge(inner, 2., (24., 24., 27.))?);
+        Ok(outer)
+    }
+}
+
 impl Bitmap {
     fn new(crop: Rect, frame: CGRect) -> Result<Self, OverlayError> {
         unsafe {
@@ -670,6 +701,9 @@ impl Panel {
 pub(super) struct Windows {
     canvas: Panel,
     tiles: Vec<Bitmap>,
+    /// One per display, retained by the canvas content view.
+    borders: Vec<Id>,
+    control: (ControlCue, bool),
     pill: Surface,
     panel: Surface,
     pointer: Pointer,
@@ -694,6 +728,8 @@ impl Windows {
         Ok(Self {
             canvas: Panel::new(true, false)?,
             tiles: vec![],
+            borders: vec![],
+            control: Default::default(),
             pill,
             editor,
             panel: Surface::new(false)?,
@@ -708,6 +744,22 @@ impl Windows {
             wake: None,
         })
     }
+    pub(super) fn set_control(&mut self, cue: ControlCue, border: bool) {
+        self.control = (cue, border);
+        self.show_borders();
+        NativeOverlay::mark_status_items(cue != ControlCue::Off);
+    }
+
+    fn show_borders(&self) {
+        let (cue, border) = self.control;
+        for &view in &self.borders {
+            unsafe {
+                msg!(view, c"setAlphaValue:", (), f64 => if cue == ControlCue::Held { 0.45 } else { 1. });
+                msg!(view, c"setHidden:", (), ObjcBool => if border && cue != ControlCue::Off { NO } else { YES });
+            }
+        }
+    }
+
     fn sync_hover(&mut self, cursor: Option<CGPoint>) {
         let old = (self.pill.ignoring, self.panel.ignoring);
         self.pill.hover(cursor, self.pointer.dragging());
@@ -754,6 +806,7 @@ impl Windows {
                 bottom - y,
             );
             let mut tiles = Vec::new();
+            let mut borders = Vec::new();
             unsafe {
                 let content = msg!(msg!(class(c"NSView"), c"alloc", Id), c"initWithFrame:", Id,
                     CGRect => rect(0., 0., right-x, bottom-y));
@@ -778,10 +831,15 @@ impl Windows {
                     tile.upload(f.patches[0].0, &f.patches[0].1)?;
                     msg!(content, c"addSubview:", (), Id => tile.view);
                     tiles.push(tile);
+                    let border = control_border(local)?;
+                    msg!(content, c"addSubview:", (), Id => border);
+                    borders.push(border);
                 }
                 self.canvas.place(frame, content);
             }
             self.tiles = tiles;
+            self.borders = borders;
+            self.show_borders();
         } else {
             for (area, pixels) in &f.patches {
                 for tile in &self.tiles {
@@ -1085,5 +1143,7 @@ impl Drop for Windows {
     fn drop(&mut self) {
         self.blur(false);
         let _ = self.set_visible(false);
+        // The tray outlives the HUD in a resident process.
+        NativeOverlay::mark_status_items(false);
     }
 }

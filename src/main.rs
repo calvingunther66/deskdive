@@ -869,6 +869,32 @@ async fn execute(mut cli: Cli) -> Result<(), Error> {
     }
     // These commands must work before onboarding and never start a desktop.
     match cli.command.take() {
+        #[cfg(target_os = "macos")]
+        Some(Command::Listen {
+            wake,
+            everything,
+            window,
+            microphone,
+            language,
+        }) => {
+            if !everything && !wake.chars().any(char::is_alphanumeric) {
+                return Err("--wake needs at least one word".into());
+            }
+            let options = deskdive::listen::ListenOptions {
+                language: language
+                    .or_else(sys_locale::get_locale)
+                    .unwrap_or_else(|| "en-US".into()),
+                wake: (!everything).then_some(wake),
+                window: std::time::Duration::from_secs(window),
+                json: cli.json,
+                microphone,
+            };
+            let audio = match &options.microphone {
+                Some(name) => audio::audio_from_input(name),
+                None => audio::platform_audio()?,
+            };
+            return Ok(deskdive::listen::run(audio.as_ref(), options).await?);
+        }
         Some(Command::Credential(action)) => {
             let store = EnvFileStore::new(
                 default_config_dir()

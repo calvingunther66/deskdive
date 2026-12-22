@@ -317,6 +317,9 @@ int64_t dd_screenshots(DDScreenshot *screens, size_t count, const uint32_t *excl
                 config.width = screen->width;
                 config.height = screen->height;
                 config.showsCursor = NO;
+                // Otherwise frames arrive in the display's profile, and matching
+                // them to sRGB on the CPU costs about as much as the capture.
+                config.colorSpaceName = kCGColorSpaceSRGB;
                 if (!config) {
                     [batch fail:EIO display:screen->display];
                     return;

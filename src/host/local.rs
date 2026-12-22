@@ -1,5 +1,4 @@
 use futures::future::BoxFuture;
-use image::codecs::jpeg::JpegEncoder;
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
@@ -236,10 +235,8 @@ fn encode(
     cropped: Option<image::RgbaImage>,
     encodes: &AtomicU64,
 ) -> Result<HostObservation, HostError> {
-    let mut image = Vec::new();
     encodes.fetch_add(1, Ordering::Relaxed);
-    JpegEncoder::new(&mut image)
-        .encode_image(cropped.as_ref().unwrap_or(&obs.frame))
+    let image = deskdive_raster::encode_screen_jpeg(cropped.as_ref().unwrap_or(&obs.frame))
         .map_err(|e| HostError::Unavailable(e.to_string()))?;
     Ok(HostObservation {
         observation_id: obs.observation_id,
@@ -249,4 +246,42 @@ fn encode(
         active_window: obs.active_window,
         pointer: obs.pointer,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use image::{ImageFormat, Rgba, RgbaImage};
+
+    /// Large flat blocks survive quantization and chroma subsampling, so any
+    /// real difference is a swapped channel, a flipped axis or blended alpha.
+    #[test]
+    fn screen_jpegs_keep_orientation_and_color_and_ignore_alpha() {
+        let colors = [
+            [220, 30, 40, 255],
+            [30, 200, 60, 0],
+            [40, 60, 210, 255],
+            [240, 240, 240, 128],
+        ];
+        let frame = RgbaImage::from_fn(130, 66, |x, y| {
+            Rgba(colors[usize::from(x >= 65) + 2 * usize::from(y >= 33)])
+        });
+        let jpeg = deskdive_raster::encode_screen_jpeg(&frame).unwrap();
+        assert!(jpeg.starts_with(&[0xff, 0xd8, 0xff, 0xe0]), "JFIF first");
+        let decoded = image::load_from_memory_with_format(&jpeg, ImageFormat::Jpeg)
+            .unwrap()
+            .into_rgb8();
+        assert_eq!(decoded.dimensions(), frame.dimensions());
+        for (at, color) in [(20, 12), (110, 12), (20, 54), (110, 54)]
+            .into_iter()
+            .zip(colors)
+        {
+            let seen = decoded.get_pixel(at.0, at.1);
+            for channel in 0..3 {
+                assert!(
+                    seen[channel].abs_diff(color[channel]) <= 4,
+                    "{at:?}: {seen:?} from {color:?}"
+                );
+            }
+        }
+    }
 }

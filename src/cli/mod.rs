@@ -171,6 +171,29 @@ pub enum Command {
         #[arg(long)]
         gui: bool,
     },
+    /// Transcribe the microphone on this Mac, one line per thing said to the agent.
+    ///
+    /// Say the wake phrase, then talk. Speech outside a conversation is dropped.
+    /// Audio is never stored or sent anywhere. Needs macOS 26 or later.
+    #[cfg(target_os = "macos")]
+    #[command(after_help = examples!("listen", "listen --wake \"computer\" --window 120", "listen --everything --json"))]
+    Listen {
+        /// Phrase that starts a conversation.
+        #[arg(long, value_name = "PHRASE", default_value = "hey claude")]
+        wake: String,
+        /// Print all speech, including other people and speakers.
+        #[arg(long, conflicts_with = "wake")]
+        everything: bool,
+        /// Seconds a conversation stays open after the last thing said.
+        #[arg(long, value_name = "SECONDS", default_value_t = 60)]
+        window: u64,
+        /// Part of the name of the input to use, such as "macbook". Defaults to the system input.
+        #[arg(long, value_name = "NAME")]
+        microphone: Option<String>,
+        /// Spoken language, such as en-US. Defaults to the system language.
+        #[arg(long, value_name = "TAG")]
+        language: Option<String>,
+    },
     /// Serve desktop tools over line-delimited JSON-RPC on standard I/O.
     #[command(after_help = examples!("mcp --print-config", "mcp --headless", "mcp --config deskdive.example.toml"))]
     Mcp {
