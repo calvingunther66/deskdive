@@ -52,6 +52,7 @@ struct TestSurfaces {
     pill_bounds: Option<Rect>,
     canvas_reset: bool,
     control: Option<(ControlCue, bool)>,
+    clicks: Vec<(i32, i32)>,
 }
 
 impl Surfaces for TestSurfaces {
@@ -60,6 +61,10 @@ impl Surfaces for TestSurfaces {
     }
     fn set_control(&mut self, cue: ControlCue, border: bool) -> ResultOf<()> {
         self.control = Some((cue, border));
+        Ok(())
+    }
+    fn agent_click(&mut self, at: (i32, i32)) -> ResultOf<()> {
+        self.clicks.push(at);
         Ok(())
     }
     fn clean_recording(&self) -> bool {
@@ -200,6 +205,29 @@ fn control_cue_outlives_quick_steps_and_ends_at_once_on_takeover() {
         assert_eq!(hud.windows.control, Some((ControlCue::Off, true)));
         hud.present(scene(PillState::Ready), true).unwrap();
         assert_eq!(hud.windows.control, Some((ControlCue::Off, true)));
+    }
+}
+
+#[test]
+fn surfaces_with_their_own_pointer_animate_clicks_off_the_canvas() {
+    for own in [false, true] {
+        let mut hud = Hud::new(
+            TestSurfaces {
+                control: own.then(Default::default),
+                ..Default::default()
+            },
+            Events::default(),
+        );
+        hud.present(scene(PillState::Running), true).unwrap();
+        hud.shared.feedback.lock().unwrap().push(HudCue {
+            generation_id: 0,
+            seq: 1,
+            at: Instant::now(),
+            kind: HudCueKind::Click { at: (30, 40) },
+        });
+        hud.accept_pending(0);
+        assert_eq!(hud.windows.clicks.as_slice(), &[(30, 40)][..own.into()]);
+        assert_eq!(hud.animation.active(), !own);
     }
 }
 

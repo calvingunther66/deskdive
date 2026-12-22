@@ -187,6 +187,8 @@ pub(super) struct Popover {
     pub sharing_annotations: bool,
     pub skin_notice: Option<MsgKey>,
     pub last_visible: HudStyle,
+    /// The surface supplies the face.
+    pub glass: bool,
     cache: Option<cosmic_text::SwashCache>,
 }
 

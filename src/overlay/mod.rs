@@ -316,10 +316,16 @@ enum ControlCue {
 
 trait Surfaces {
     /// Surfaces that answer true receive `set_control` and its timed wakeups.
+    /// They animate the agent's pointer and clicks themselves, and lay system
+    /// glass behind the Pill and the panel.
     fn shows_control(&self) -> bool {
         false
     }
     fn set_control(&mut self, _cue: ControlCue, _border: bool) -> ResultOf<()> {
+        Ok(())
+    }
+    /// The agent clicked at these global pixels.
+    fn agent_click(&mut self, _at: (i32, i32)) -> ResultOf<()> {
         Ok(())
     }
     #[allow(dead_code)]

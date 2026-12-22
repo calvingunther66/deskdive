@@ -11,7 +11,7 @@ use crate::{
     i18n::measure::measure_width,
     overlay::{
         OverlayError,
-        render::{draw_buffer, face, fill, rounded, stroke},
+        render::{ORANGE, draw_buffer, face, fill, rounded, scrim, stroke},
     },
     recording::{RecordingErrorCode, RecordingState, RecordingStatus},
 };
@@ -714,7 +714,11 @@ impl Popover {
             hits: Vec::new(),
             scroll: None,
         };
-        face(&mut view.pixels, radius_px, s, 245);
+        if self.glass {
+            scrim(&mut view.pixels, radius_px, s);
+        } else {
+            face(&mut view.pixels, radius_px, s, 245);
+        }
         let first = px(top).min(bounds.height);
         let last = bounds.height.saturating_sub(px(16.)).max(first);
         let visible = last - first;
@@ -728,6 +732,7 @@ impl Popover {
             s,
             hits: &mut view.hits,
             hovered: self.hovered.as_ref(),
+            accent: if self.glass { ORANGE } else { VERMILION },
         };
         let (header, body) = sheet.items.split_at_mut(split);
         painter.paint(&mut view.pixels, header, 0, 0);
@@ -783,6 +788,7 @@ struct Painter<'a> {
     s: f32,
     hits: &'a mut Vec<(Rect, PanelTarget)>,
     hovered: Option<&'a PanelTarget>,
+    accent: Color,
 }
 
 impl Painter<'_> {
@@ -824,7 +830,7 @@ impl Painter<'_> {
                 Content::Text(buffer, ink) => {
                     draw_buffer((self.fonts, self.cache), pixels, b, *ink, buffer)
                 }
-                Content::Icon(icon) => icon.draw(pixels, b, s),
+                Content::Icon(icon) => icon.draw(pixels, b, s, self.accent),
                 Content::Divider => {
                     if let Some(path) = rounded(Rect { height: 1, ..b }, 0.) {
                         fill(pixels, &path, Color::rgba(244, 241, 234, 36));
@@ -836,7 +842,7 @@ impl Painter<'_> {
 }
 
 impl Symbol {
-    fn draw(self, dst: &mut Pixmap, b: Rect, s: f32) {
+    fn draw(self, dst: &mut Pixmap, b: Rect, s: f32, accent: Color) {
         let x = b.x as f32;
         let y = b.y as f32;
         let line = |dst: &mut Pixmap, points: &[(f32, f32)], color, width| {
@@ -862,11 +868,11 @@ impl Symbol {
                 }
             }
             Self::Status(SessionState::Running) => {
-                fill(dst, &circle(6.), VERMILION);
+                fill(dst, &circle(6.), accent);
                 line(dst, &[(8., 6.), (8., 10.)], INK, 2.);
             }
             Self::Status(_) => stroke(dst, &circle(5.), INK, 1.6 * s),
-            Self::Pending => fill(dst, &circle(3.), VERMILION),
+            Self::Pending => fill(dst, &circle(3.), accent),
             Self::Stop => {
                 let inset = (3. * s).round() as i32;
                 let side = (10. * s).round() as u32;
@@ -879,7 +885,7 @@ impl Symbol {
                     },
                     2. * s,
                 ) {
-                    fill(dst, &path, VERMILION);
+                    fill(dst, &path, accent);
                 }
             }
             Self::Resume => line(dst, &[(4., 2.), (13., 8.), (4., 14.), (4., 2.)], INK, 1.8),
