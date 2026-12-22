@@ -5,7 +5,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     desktop::{
-        FocusMatch, InterventionSource, Primitive, TextEntryEvidence, focus::pick_focus_window,
+        FocusMatch, InterventionSource, Primitive, TextEntryEvidence,
+        focus::{named_window, pick_focus_window},
     },
     models::{Check, Ctx, Decider, Motor, MotorGoal, OsPredicate, Verify, motor::telemetry},
     overlay::{
@@ -618,8 +619,34 @@ impl Work {
                     }
                     "focus_window" => {
                         native::validate_focus_target(&target)?;
-                        if let Some(candidates) = self.wait(self.desktop.list_windows()).await? {
-                            match pick_focus_window(&candidates, &target) {
+                        let candidates = self.wait(self.desktop.list_windows()).await?;
+                        let named = candidates
+                            .as_deref()
+                            .filter(|_| cfg!(target_os = "macos"))
+                            .and_then(|windows| named_window(windows, &target));
+                        let mut picked = named.map(FocusMatch::Unique).or_else(|| {
+                            let windows = candidates.as_deref()?;
+                            Some(pick_focus_window(windows, &target))
+                        });
+                        // Only titles are left to match. On macOS an application of that
+                        // name wins, even if it is hidden, minimized or on another Space,
+                        // where the window list does not show it.
+                        let opened = cfg!(target_os = "macos")
+                            && named.is_none()
+                            && candidates.is_some()
+                            && match self.wait(native::launch("focus_window", &target)).await {
+                                Ok(()) => true,
+                                Err(
+                                    ControlError::InvalidRequest(_)
+                                    | ControlError::Desktop(DesktopError::Backend(_)),
+                                ) => false,
+                                Err(error) => return Err(error),
+                            };
+                        if opened {
+                            picked = None;
+                        }
+                        if let Some(picked) = picked {
+                            match picked {
                                 FocusMatch::Unique(chosen) => {
                                     if let Some(confirmed) = self
                                         .confirm_already_focused(
@@ -636,15 +663,29 @@ impl Work {
                                     {
                                         return Ok(confirmed);
                                     }
+                                    // The gate reviewed only the request text. A title
+                                    // or ID must not reach an application whose name
+                                    // would have needed local confirmation.
+                                    if !gate::destructive(&target)
+                                        && let Some(app) = chosen.app.as_deref()
+                                        && gate::destructive(app)
+                                    {
+                                        return Ok(ResultMsg::Failed(format!(
+                                            "Focusing \"{app}\" requires local confirmation. Request it by application name."
+                                        )));
+                                    }
                                     id = before.observation_id;
                                     let activated = self
                                         .wait(self.desktop.focus_window_by_id(&chosen.id))
                                         .await?;
                                     // A unique ID or app can still have a shared title.
-                                    // Never retry by title if it loses that distinction.
+                                    // Never retry by title if it loses that distinction,
+                                    // or on macOS, where it would name an application.
                                     if !activated
+                                        && !cfg!(target_os = "macos")
+                                        && let Some(candidates) = &candidates
                                         && matches!(
-                                            pick_focus_window(&candidates, &chosen.title),
+                                            pick_focus_window(candidates, &chosen.title),
                                             FocusMatch::Unique(window) if window.id == chosen.id
                                         )
                                     {
@@ -679,19 +720,21 @@ impl Work {
                                 }
                             }
                         } else {
-                            if let Some(confirmed) = self
-                                .confirm_already_focused(
-                                    &mut before,
-                                    before_out,
-                                    started_at,
-                                    |obs| native::focused(obs, &target),
-                                )
-                                .await?
-                            {
-                                return Ok(confirmed);
+                            if !opened {
+                                if let Some(confirmed) = self
+                                    .confirm_already_focused(
+                                        &mut before,
+                                        before_out,
+                                        started_at,
+                                        |obs| native::focused(obs, &target),
+                                    )
+                                    .await?
+                                {
+                                    return Ok(confirmed);
+                                }
+                                id = before.observation_id;
+                                self.wait(native::launch("focus_window", &target)).await?;
                             }
-                            id = before.observation_id;
-                            self.wait(native::launch("focus_window", &target)).await?;
                             predicate = Some(OsPredicate::WindowTitleContains(target));
                         }
                         let receipt = Receipt {

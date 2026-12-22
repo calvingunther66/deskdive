@@ -2586,6 +2586,10 @@ mod terminal_contracts {
             "usage",
             "history",
             "self-check",
+            #[cfg(target_os = "macos")]
+            "listen --wake computer --window 30 --language en-GB --microphone macbook",
+            #[cfg(target_os = "macos")]
+            "listen --everything",
             "doctor --auth",
             "daemon run",
             "daemon start",

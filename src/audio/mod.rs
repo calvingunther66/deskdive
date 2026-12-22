@@ -51,6 +51,12 @@ pub fn platform_audio() -> Result<Arc<dyn AudioBackend>, AudioError> {
     platform_audio_with_tap(None)
 }
 
+/// Capture from the first input whose name contains `name`, ignoring case.
+#[cfg(target_os = "macos")]
+pub fn audio_from_input(name: &str) -> Arc<dyn AudioBackend> {
+    Arc::new(native::CpalAudio::from_input(name))
+}
+
 /// Open platform audio with an optional passive nonblocking tap observer.
 pub fn platform_audio_with_tap(
     tap: Option<Arc<AudioTap>>,

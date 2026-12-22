@@ -1,3 +1,51 @@
+/// Skipped where the SDK has no on-device transcriber (before macOS 26).
+fn build_apple_speech() {
+    use std::{path::PathBuf, process::Command};
+    let run = |command: &mut Command| {
+        let output = command.output().ok().filter(|o| o.status.success())?;
+        Some(String::from_utf8(output.stdout).ok()?.trim().to_owned())
+    };
+    let xcrun = |args: &[&str]| run(Command::new("xcrun").args(["--sdk", "macosx"]).args(args));
+    let source = "src/models/speech/apple.swift";
+    println!("cargo:rerun-if-changed={source}");
+    println!("cargo:rustc-check-cfg=cfg(apple_speech)");
+    let supported = xcrun(&["--show-sdk-version"])
+        .and_then(|v| v.split('.').next()?.parse::<u32>().ok())
+        .is_some_and(|major| major >= 26);
+    let (true, Some(sdk), Some(swiftc)) = (
+        supported,
+        xcrun(&["--show-sdk-path"]),
+        xcrun(&["--find", "swiftc"]),
+    ) else {
+        println!("cargo:warning=No macOS 26 SDK: `deskdive listen` will be unavailable");
+        return;
+    };
+    let arch = match std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
+        Ok("aarch64") => "arm64",
+        _ => "x86_64",
+    };
+    let version = std::env::var("MACOSX_DEPLOYMENT_TARGET").unwrap_or_else(|_| "11.0".to_owned());
+    let object = PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("apple_speech.o");
+    let status = Command::new(swiftc)
+        .args(["-parse-as-library", "-emit-object", "-Osize", "-wmo"])
+        .args(["-swift-version", "5", "-module-name", "DeskDiveSpeech"])
+        // The system has the runtime. Do not link back-deployment shims.
+        .args(["-runtime-compatibility-version", "none"])
+        .args(["-target", &format!("{arch}-apple-macos{version}")])
+        .args(["-sdk", &sdk, "-o"])
+        .arg(&object)
+        .arg(source)
+        .status()
+        .expect("swiftc");
+    assert!(status.success(), "swiftc failed on {source}");
+    cc::Build::new().object(&object).compile("deskdive_speech");
+    println!("cargo:rustc-link-search=native={sdk}/usr/lib/swift");
+    println!("cargo:rustc-link-arg=-Wl,-rpath,/usr/lib/swift");
+    // Missing on macOS 11, where only this command needs it.
+    println!("cargo:rustc-link-arg=-Wl,-weak-lswift_Concurrency");
+    println!("cargo:rustc-cfg=apple_speech");
+}
+
 fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         let file = "src/desktop/macos/screenshot.m";
@@ -37,6 +85,7 @@ fn main() {
         ] {
             println!("cargo:rustc-link-lib=framework={framework}");
         }
+        build_apple_speech();
         println!("cargo:rustc-link-lib=framework=Foundation");
         println!("cargo:rustc-link-arg=-fapple-link-rtlib");
         println!("cargo:rustc-link-arg=-Wl,-weak_framework,ScreenCaptureKit");

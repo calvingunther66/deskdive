@@ -32,6 +32,11 @@ use animation::{Canvas, FRAME, FeedbackInbox, MotionTrail, VisualReplay};
 
 const LAYOUT_SETTLE: Duration = Duration::from_millis(250);
 const SPEECH_EXPANSION: Duration = Duration::from_millis(160);
+/// A step can finish in milliseconds. Staying bright between quick steps keeps
+/// the border from flashing.
+const CONTROL_BRIGHT: Duration = Duration::from_secs(1);
+/// About as long as a model thinks between two steps.
+const CONTROL_HOLD: Duration = Duration::from_secs(10);
 
 pub(super) use super::{DrawUpdate, Surfaces};
 
@@ -562,6 +567,8 @@ struct Hud<S> {
     countdown: Option<String>,
     expired_presentation: Option<u64>,
     last_panel_gen: Option<u64>,
+    control: (ControlCue, bool),
+    step_ended: Option<Instant>,
     options: HudOptions,
 }
 
@@ -617,6 +624,8 @@ impl<S: Surfaces> Hud<S> {
             countdown: None,
             expired_presentation: None,
             last_panel_gen: Some(0),
+            control: Default::default(),
+            step_ended: None,
             options,
             shared,
             context: HudContext::default(),
@@ -1289,6 +1298,7 @@ impl<S: Surfaces> Hud<S> {
         self.layout = Some(layout);
         self.scene = Some(scene);
         self.next_frame = now + FRAME;
+        self.sync_control(now)?;
         let upload_canvas = full || self.deferred || self.windows.take_canvas_reset();
         // The retained pixels may already differ from the server's copy.
         // Clear this flag only once the entire presentation has succeeded.
@@ -1696,9 +1706,47 @@ impl<S: Surfaces> Hud<S> {
         Ok(())
     }
 
+    /// The agent keeps its claim for a while after each step, because hosts pause
+    /// between calls. A takeover, pause, review or stop ends the claim at once.
+    fn sync_control(&mut self, now: Instant) -> ResultOf<()> {
+        if !self.windows.shows_control() {
+            return Ok(());
+        }
+        let cue = match self.scene.as_ref().map(|scene| &scene.pill) {
+            Some(PillState::Running) if !self.retired => {
+                self.step_ended = None;
+                ControlCue::Active
+            }
+            Some(PillState::Ready | PillState::Listening)
+                if !self.retired && self.control.0 != ControlCue::Off =>
+            {
+                let idle = now.saturating_duration_since(*self.step_ended.get_or_insert(now));
+                if idle < CONTROL_BRIGHT {
+                    ControlCue::Active
+                } else if idle < CONTROL_HOLD {
+                    ControlCue::Held
+                } else {
+                    ControlCue::Off
+                }
+            }
+            _ => ControlCue::Off,
+        };
+        if cue == ControlCue::Off {
+            self.step_ended = None;
+        }
+        // Tray-only asks for a clear screen. The menu bar icon still changes.
+        let border = self.chrome.resolved_style(self.options.style) != HudStyle::TrayOnly;
+        if self.control != (cue, border) {
+            self.windows.set_control(cue, border)?;
+            self.control = (cue, border);
+        }
+        Ok(())
+    }
+
     fn poll(&mut self) -> ResultOf<()> {
         let inputs = self.windows.poll()?;
         let retired = self.retire_cues();
+        self.sync_control(Instant::now())?;
         let Some(scene) = &self.scene else {
             return Ok(());
         };
@@ -1975,6 +2023,13 @@ impl<S: Surfaces> Hud<S> {
         let Some(scene) = &self.scene else {
             return wait;
         };
+        if let Some(ended) = self.step_ended {
+            until(if self.control.0 == ControlCue::Active {
+                ended + CONTROL_BRIGHT
+            } else {
+                ended + CONTROL_HOLD
+            });
+        }
         for at in self
             .confirm_armed_at
             .into_iter()

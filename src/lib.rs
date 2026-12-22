@@ -10,6 +10,8 @@ pub mod diagnostics;
 pub mod frame;
 pub mod host;
 pub mod i18n;
+#[cfg(target_os = "macos")]
+pub mod listen;
 pub mod mcp;
 pub mod models;
 pub mod overlay;

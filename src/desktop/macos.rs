@@ -18,6 +18,7 @@ mod monitor;
 pub(crate) mod objc;
 pub(crate) mod protected;
 mod screen;
+mod windows;
 pub(crate) use filter::valid_hud;
 pub(crate) use screen::Screen;
 pub(crate) use screen::{capture_capabilities, screens};
@@ -321,6 +322,26 @@ impl OwnedCF {
         ))
     }
 
+    /// Position and size in global points.
+    fn frame(&self) -> Result<CGRect, ProtectedEntryReason> {
+        const AX_POINT: u32 = 1;
+        const AX_SIZE: u32 = 2;
+        let position = self.attribute(c"AXPosition")?.ok_or(QueryFailed)?;
+        let size = self.attribute(c"AXSize")?.ok_or(QueryFailed)?;
+        let mut frame = CGRect::default();
+        unsafe {
+            if CFGetTypeID(position.0) != AXValueGetTypeID()
+                || CFGetTypeID(size.0) != AXValueGetTypeID()
+                || AXValueGetValue(position.0, AX_POINT, (&raw mut frame.origin).cast()) == 0
+                || AXValueGetValue(size.0, AX_SIZE, (&raw mut frame.size).cast()) == 0
+                || frame.is_empty()
+            {
+                return Err(QueryFailed);
+            }
+        }
+        Ok(frame)
+    }
+
     // Match the same frontmost layer-zero window as screen::active_window.
     // AX and Quartz both report global points, including on mixed-DPI desktops.
     fn quartz_identity(&self, pid: i32) -> Result<(String, u32), ProtectedEntryReason> {
@@ -330,21 +351,9 @@ impl OwnedCF {
             fn CGRectMakeWithDictionaryRepresentation(value: CFRef, rect: *mut CGRect) -> bool;
             fn CGRectEqualToRect(a: CGRect, b: CGRect) -> bool;
         }
-        let position = self.attribute(c"AXPosition")?.ok_or(QueryFailed)?;
-        let size = self.attribute(c"AXSize")?.ok_or(QueryFailed)?;
-        let mut frame = CGRect::default();
+        let frame = self.frame()?;
         let _pool = Pool::new();
         unsafe {
-            const AX_POINT: u32 = 1;
-            const AX_SIZE: u32 = 2;
-            if CFGetTypeID(position.0) != AXValueGetTypeID()
-                || CFGetTypeID(size.0) != AXValueGetTypeID()
-                || AXValueGetValue(position.0, AX_POINT, (&raw mut frame.origin).cast()) == 0
-                || AXValueGetValue(size.0, AX_SIZE, (&raw mut frame.size).cast()) == 0
-                || frame.is_empty()
-            {
-                return Err(QueryFailed);
-            }
             let list = window::copy_window_info(
                 window::kCGWindowListOptionOnScreenOnly
                     | window::kCGWindowListExcludeDesktopElements,
@@ -733,6 +742,14 @@ impl Driver for MacDesktop {
 
     fn caps(&self) -> Capabilities {
         self.capabilities
+    }
+
+    async fn list_windows(&self) -> Result<Option<Vec<FocusCandidate>>, DesktopError> {
+        windows::list_windows().await
+    }
+
+    async fn focus_window_by_id(&self, id: &str) -> Result<bool, DesktopError> {
+        windows::focus_window_by_id(id).await
     }
 }
 

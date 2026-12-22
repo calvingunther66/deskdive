@@ -4,7 +4,7 @@ use super::*;
 use core_graphics::image::CGImage;
 use core_graphics::{
     base::{kCGBitmapByteOrder32Big, kCGImageAlphaPremultipliedLast},
-    color_space::CGColorSpace,
+    color_space::{CGColorSpace, kCGColorSpaceSRGB},
     context::CGContext,
     display::{CFArray, CGDisplay, CGSize},
     window,
@@ -342,6 +342,9 @@ fn compose(
     images: impl IntoIterator<Item = Result<(Rect, CGImage), DesktopError>>,
 ) -> Result<RgbaImage, DesktopError> {
     let mut frame = RgbaImage::new(bounds.width, bounds.height);
+    // DeviceRGB produces the same pixels, but misses Quartz's matching-space fast path.
+    let srgb = CGColorSpace::create_with_name(unsafe { kCGColorSpaceSRGB })
+        .ok_or_else(|| DesktopError::Backend("CGColorSpaceCreateWithName (sRGB)".into()))?;
     // The context borrows the frame allocation, and is dropped before the frame is returned.
     let context = CGContext::create_bitmap_context(
         Some(frame.as_mut_ptr().cast()),
@@ -349,7 +352,7 @@ fn compose(
         bounds.height as usize,
         8,
         bounds.width as usize * 4,
-        &CGColorSpace::create_device_rgb(),
+        &srgb,
         kCGBitmapByteOrder32Big | kCGImageAlphaPremultipliedLast,
     );
     for image in images {
@@ -399,6 +402,51 @@ fn focused_pid() -> Option<i32> {
     }
 }
 
+/// A layer-zero window. Quartz omits titles without Screen Recording access.
+pub(super) struct NormalWindow {
+    pub(super) id: u32,
+    pub(super) pid: i32,
+    pub(super) title: Option<String>,
+    pub(super) app: Option<String>,
+    pub(super) frame: Option<CGRect>,
+}
+
+/// Normal windows on the visible Spaces, front to back. Call inside a [`Pool`].
+pub(super) fn normal_windows() -> Option<impl Iterator<Item = NormalWindow>> {
+    let list = window::copy_window_info(
+        window::kCGWindowListOptionOnScreenOnly | window::kCGWindowListExcludeDesktopElements,
+        0,
+    )?;
+    // CFNumber and CFString are toll-free bridged to NSNumber and NSString and
+    // borrowed from the list.
+    Some((0..list.len()).filter_map(move |index| unsafe {
+        let dict = *list.get(index)?;
+        let value = |key| CFDictionaryGetValue(dict, key);
+        if msg!(value(window::kCGWindowLayer.cast()), c"intValue", i32) != 0 {
+            return None;
+        }
+        let string = |key| {
+            let text = msg!(value(key), c"UTF8String", *const c_char);
+            (!text.is_null()).then(|| CStr::from_ptr(text).to_string_lossy().into_owned())
+        };
+        let bounds = value(window::kCGWindowBounds.cast());
+        let mut frame = CGRect::default();
+        let framed =
+            !bounds.is_null() && CGRectMakeWithDictionaryRepresentation(bounds, &mut frame);
+        Some(NormalWindow {
+            id: msg!(
+                value(window::kCGWindowNumber.cast()),
+                c"unsignedIntValue",
+                u32
+            ),
+            pid: msg!(value(window::kCGWindowOwnerPID.cast()), c"intValue", i32),
+            title: string(window::kCGWindowName.cast()),
+            app: string(window::kCGWindowOwnerName.cast()),
+            frame: framed.then_some(frame),
+        })
+    }))
+}
+
 pub(super) fn active_window(screens: &[Screen]) -> Option<WindowInfo> {
     let _pool = Pool::new();
     let pid = focused_pid().unwrap_or_else(|| unsafe {
@@ -409,58 +457,24 @@ pub(super) fn active_window(screens: &[Screen]) -> Option<WindowInfo> {
     if pid <= 0 {
         return None;
     }
-    let list = window::copy_window_info(
-        window::kCGWindowListOptionOnScreenOnly | window::kCGWindowListExcludeDesktopElements,
-        0,
-    )?;
-    // Quartz returns front-to-back dictionaries. CFNumber and CFString are
-    // toll-free bridged to NSNumber and NSString and borrowed from the list.
-    for dict in &list {
-        unsafe {
-            let value = |key| CFDictionaryGetValue(*dict, key);
-            if msg!(value(window::kCGWindowOwnerPID.cast()), c"intValue", i32) != pid
-                || msg!(value(window::kCGWindowLayer.cast()), c"intValue", i32) != 0
-            {
-                continue;
-            }
-            let string = |key| {
-                let text = msg!(value(key), c"UTF8String", *const c_char);
-                (!text.is_null()).then(|| CStr::from_ptr(text).to_string_lossy().into_owned())
-            };
-            let id = msg!(
-                value(window::kCGWindowNumber.cast()),
-                c"unsignedIntValue",
-                u32
-            );
-            let value = value(window::kCGWindowBounds.cast());
-            let mut rect = CGRect::default();
-            let bounds =
-                if !value.is_null() && CGRectMakeWithDictionaryRepresentation(value, &mut rect) {
-                    screens
-                        .iter()
-                        .find(|s| s.points.is_intersects(&rect))
-                        .map(|s| {
-                            let (x, y) = s.to_pixels(rect.origin);
-                            Rect {
-                                x,
-                                y,
-                                width: (rect.size.width * s.scale).round() as u32,
-                                height: (rect.size.height * s.scale).round() as u32,
-                            }
-                        })
-                } else {
-                    None
-                };
-            return Some(WindowInfo {
-                editable: None, // Quartz window metadata does not identify the focused control.
-                id: id.to_string(),
-                title: string(window::kCGWindowName.cast()).unwrap_or_default(),
-                app: string(window::kCGWindowOwnerName.cast()),
-                bounds,
-            });
-        }
-    }
-    None
+    let front = normal_windows()?.find(|window| window.pid == pid)?;
+    let bounds = front.frame.and_then(|frame| {
+        let screen = screens.iter().find(|s| s.points.is_intersects(&frame))?;
+        let (x, y) = screen.to_pixels(frame.origin);
+        Some(Rect {
+            x,
+            y,
+            width: (frame.size.width * screen.scale).round() as u32,
+            height: (frame.size.height * screen.scale).round() as u32,
+        })
+    });
+    Some(WindowInfo {
+        editable: None, // Quartz window metadata does not identify the focused control.
+        id: front.id.to_string(),
+        title: front.title.unwrap_or_default(),
+        app: front.app,
+        bounds,
+    })
 }
 
 #[cfg(test)]

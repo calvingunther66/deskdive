@@ -134,6 +134,7 @@ static const dispatch_time_t late = 3500 * NSEC_PER_MSEC;
 @interface FixtureConfiguration : NSObject
 @property size_t width, height;
 @property BOOL showsCursor;
+@property CFStringRef colorSpaceName;
 @end
 @implementation FixtureConfiguration
 @end
@@ -146,7 +147,8 @@ static const dispatch_time_t late = 3500 * NSEC_PER_MSEC;
     ++fixture->stats->starts;
     size_t index = filter.display - 1;
     CGImageRef image = fixture->images[index];
-    if (config.width != CGImageGetWidth(image) || config.height != CGImageGetHeight(image) || config.showsCursor) {
+    if (config.width != CGImageGetWidth(image) || config.height != CGImageGetHeight(image) || config.showsCursor ||
+        !config.colorSpaceName || !CFEqual(config.colorSpaceName, kCGColorSpaceSRGB)) {
         handler(NULL, nil);
         return;
     }

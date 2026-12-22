@@ -1,0 +1,11 @@
+[package]
+name = "deskdive-raster"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Speed-optimized pixel kernels for DeskDive"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+image = { version = "0.25", default-features = false, features = ["jpeg"] }

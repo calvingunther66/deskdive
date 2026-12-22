@@ -142,6 +142,28 @@ pub fn pick_focus_window<'a>(candidates: &'a [FocusCandidate], target: &str) -> 
     FocusMatch::from_candidates(matches)
 }
 
+/// The window a macOS request names outright: an exact ID, or the front window
+/// of an application on screen, as with the Dock. Titles never count here.
+/// Candidates must be ordered front to back.
+pub fn named_window<'a>(
+    candidates: &'a [FocusCandidate],
+    target: &str,
+) -> Option<&'a FocusCandidate> {
+    let target = target.trim();
+    let app = target.to_lowercase();
+    candidates
+        .iter()
+        .find(|window| window.id.eq_ignore_ascii_case(target))
+        .or_else(|| {
+            candidates.iter().find(|window| {
+                window
+                    .app
+                    .as_deref()
+                    .is_some_and(|name| name.trim().to_lowercase() == app)
+            })
+        })
+}
+
 pub fn format_ambiguous(target: &str, matches: &[&FocusCandidate]) -> String {
     let listed: Vec<String> = matches
         .iter()
@@ -192,6 +214,20 @@ mod tests {
             title: title.into(),
             app: app.map(str::to_owned),
             class: class.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn named_window_takes_an_id_or_an_apps_front_window_but_never_a_title() {
+        let windows = [
+            candidate("9", "Mail", Some("Finder"), None),
+            candidate("7", "Inbox", Some("Mail"), None),
+            candidate("3", "7", Some("Mail"), None),
+        ];
+        assert_eq!(named_window(&windows, " mail "), Some(&windows[1]));
+        assert_eq!(named_window(&windows, "7"), Some(&windows[1]));
+        for target in ["Mai", "Inbox", "Notes"] {
+            assert_eq!(named_window(&windows, target), None, "{target}");
         }
     }
 

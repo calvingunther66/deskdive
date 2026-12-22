@@ -27,6 +27,7 @@ clap = { version = "4", features = ["derive"] }
 cosmic-text = "0.19"
 crossterm = { version = "0.29", default-features = false, features = ["events", "windows"] }
 csv = "1"
+deskdive-raster = { path = "crates/raster" }
 futures = { version = "0.3", default-features = false, features = ["std", "async-await"] }
 hyper-util = { version = "0.1.22", default-features = false, features = ["client-proxy"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
@@ -86,6 +87,11 @@ codegen-units = 1
 opt-level = "s"
 strip = "symbols"
 panic = "unwind"
+
+# Generic image code is compiled by its caller, so the image override below only
+# reaches resize and JPEG when they are instantiated in this crate.
+[profile.release.package.deskdive-raster]
+opt-level = 3
 
 [profile.release.package.image]
 opt-level = 3

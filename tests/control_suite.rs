@@ -7283,6 +7283,150 @@ async fn focus_window_reports_ambiguity_even_when_one_matching_window_is_active(
     assert!(desktop.focused_ids.lock().unwrap().is_empty());
 }
 
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn focus_window_by_app_name_activates_the_front_window_on_macos() {
+    let io = Arc::new(Recorder::default());
+    let fake = Arc::new(FakeDesktop::new());
+    fake.set_windows(Some(
+        [("31", "Inbox"), ("12", "Drafts")]
+            .map(|(id, title)| FocusCandidate {
+                id: id.into(),
+                title: title.into(),
+                app: Some("Mail".into()),
+                class: None,
+            })
+            .into(),
+    ));
+    let desktop = Arc::new(FocusDesktopWrapper::new(fake));
+    let control = io.start_with(desktop.clone(), io.io.clone()).await;
+
+    let result = submit(&control, semantic("focus_window", "Mail"))
+        .await
+        .unwrap();
+    assert_eq!(*desktop.focused_ids.lock().unwrap(), ["31"]);
+    assert!(
+        matches!(
+            result,
+            ResultMsg::Verified(Evidence {
+                verdict: Verdict::Confirmed { .. },
+                ..
+            })
+        ),
+        "{result:?}"
+    );
+}
+
+/// Runs with a fake `open`, so no real application starts.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn focus_window_prefers_applications_and_never_launches_a_window_title_on_macos() {
+    use std::{env, fs, os::unix::fs::PermissionsExt};
+
+    const LOG: &str = "DESKDIVE_TEST_OPEN_LOG";
+    let Some(log) = env::var_os(LOG) else {
+        let dir = tempfile::tempdir().unwrap();
+        let open = dir.path().join("open");
+        fs::write(
+            &open,
+            concat!(
+                "#!/bin/sh\n",
+                "printf '%s\\n' \"$*\" >> \"$DESKDIVE_TEST_OPEN_LOG\"\n",
+                "case \"$2\" in Music|Notes) exit 0;; *) exit 1;; esac\n",
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&open, fs::Permissions::from_mode(0o700)).unwrap();
+        let output = tokio::process::Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "focus_window_prefers_applications_and_never_launches_a_window_title_on_macos",
+                "--nocapture",
+            ])
+            .env("PATH", dir.path())
+            .env(LOG, dir.path().join("opened"))
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    };
+
+    let folder = ("5", "Music", "Finder");
+    let notes = ("6", "Meeting Notes - Google Docs", "Safari");
+    let player = ("8", "Albums", "Music");
+    // windows, target, refused by Accessibility, `open` calls, focused IDs
+    for (windows, target, refuse, opened, focused) in [
+        // A hidden application wins over a title that equals or mentions it.
+        (vec![folder], "Music", false, "-a Music\n", vec![]),
+        (vec![notes], "Notes", false, "-a Notes\n", vec![]),
+        // On screen, its own window wins and nothing is launched.
+        (vec![folder, player], "Music", false, "", vec!["8"]),
+        // Without such an application, titles match.
+        (
+            vec![notes],
+            "Meeting Notes",
+            false,
+            "-a Meeting Notes\n",
+            vec!["6"],
+        ),
+        // A refused window is never retried by its title.
+        (vec![folder], "5", true, "", vec!["5"]),
+    ] {
+        fs::write(&log, "").unwrap();
+        let io = Arc::new(Recorder::default());
+        let fake = Arc::new(FakeDesktop::new());
+        fake.set_windows(Some(
+            windows
+                .iter()
+                .map(|(id, title, app)| FocusCandidate {
+                    id: (*id).into(),
+                    title: (*title).into(),
+                    app: Some((*app).into()),
+                    class: None,
+                })
+                .collect(),
+        ));
+        let mut desktop = FocusDesktopWrapper::new(fake);
+        desktop.refuse_activation = refuse;
+        let desktop = Arc::new(desktop);
+        let control = io.start_with(desktop.clone(), io.io.clone()).await;
+        let _ = submit(&control, semantic("focus_window", target)).await;
+        assert_eq!(fs::read_to_string(&log).unwrap(), opened, "{target}");
+        assert_eq!(*desktop.focused_ids.lock().unwrap(), focused, "{target}");
+    }
+}
+
+#[tokio::test]
+async fn focus_window_by_title_or_id_cannot_skip_confirmation_for_a_guarded_app() {
+    for target in ["zsh", "77"] {
+        let io = Arc::new(Recorder::default());
+        let fake = Arc::new(FakeDesktop::new());
+        fake.set_windows(Some(vec![FocusCandidate {
+            id: "77".into(),
+            title: "zsh".into(),
+            app: Some("Terminal".into()),
+            class: None,
+        }]));
+        let desktop = Arc::new(FocusDesktopWrapper::new(fake));
+        let control = io.start_with(desktop.clone(), io.io.clone()).await;
+
+        let result = submit(&control, semantic("focus_window", target))
+            .await
+            .unwrap();
+        assert!(
+            matches!(&result, ResultMsg::Failed(reason) if reason.contains("local confirmation")),
+            "{target}: {result:?}"
+        );
+        assert!(desktop.focused_ids.lock().unwrap().is_empty());
+    }
+}
+
 #[tokio::test]
 async fn focus_window_prefers_higher_tier_window_over_active_app_match_and_verifies_exact_id() {
     let io = Arc::new(Harness::default());

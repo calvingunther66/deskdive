@@ -21,6 +21,25 @@ fn helmet_at(size: usize) -> Vec<u8> {
     pixels
 }
 
+/// The helmet in white on a solid badge, for while the agent has the desktop.
+/// Not a template, so the status bar keeps the color.
+fn badge_at(size: usize) -> Vec<u8> {
+    const ACCENT: [f64; 3] = [217., 78., 40.];
+    let mut pixels = helmet_at(size);
+    let (half, radius) = (size as f64 / 2., size as f64 / 4.);
+    for (i, pixel) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let corner = |at: usize| ((at as f64 + 0.5 - half).abs() - (half - radius)).max(0.);
+        let edge = radius - corner(i % size).hypot(corner(i / size));
+        let coverage = (edge + 0.5).clamp(0., 1.);
+        let helmet = f64::from(pixel[3]) / 255.;
+        for (channel, accent) in pixel.iter_mut().zip(ACCENT) {
+            *channel = ((accent + (255. - accent) * helmet) * coverage).round() as u8;
+        }
+        pixel[3] = (255. * coverage).round() as u8;
+    }
+    pixels
+}
+
 fn helmet() -> [u8; 36 * 36 * 4] {
     helmet_at(36).try_into().unwrap()
 }
@@ -48,6 +67,23 @@ pub(super) fn start() -> std::sync::Arc<dyn super::TrayHost> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn control_badge_is_a_solid_premultiplied_tile_with_a_white_helmet() {
+        let pixels = super::badge_at(36);
+        let at = |x: usize, y: usize| &pixels[(y * 36 + x) * 4..][..4];
+        assert_eq!(at(18, 5), [255; 4]);
+        assert_eq!(at(18, 19), [217, 78, 40, 255]);
+        assert_eq!(at(0, 18), [217, 78, 40, 255]);
+        assert_eq!(at(0, 0)[3], 0);
+        assert!(
+            pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|p| p[..3].iter().all(|c| *c <= p[3]))
+        );
+    }
+
     #[test]
     fn template_helmet_has_clear_edges_and_transparent_visor() {
         let pixels = super::helmet();
@@ -194,6 +230,21 @@ mod native {
         pub(crate) fn clear_status_items() {
             ITEMS.with_borrow_mut(|items| items.clear());
         }
+
+        /// Call on the AppKit thread.
+        pub(crate) fn mark_status_items(in_control: bool) {
+            ITEMS.with_borrow(|items| {
+                for item in items.values() {
+                    let image = icon(in_control);
+                    if !image.is_null() {
+                        unsafe {
+                            let button = msg!(item.status, c"button", Id);
+                            msg!(button, c"setImage:", (), Id => image);
+                        }
+                    }
+                }
+            });
+        }
     }
     struct Item {
         status: Id,
@@ -284,13 +335,18 @@ mod native {
         }
     }
 
-    fn template() -> Id {
+    fn icon(in_control: bool) -> Id {
+        let sides = if in_control {
+            [(36, super::badge_at(36)), (54, super::badge_at(54))]
+        } else {
+            [(36, super::helmet().to_vec()), (54, super::helmet_at(54))]
+        };
         unsafe {
             let size = CGSize::new(18., 18.);
             let image =
                 msg!(msg!(class(c"NSImage"), c"alloc", Id), c"initWithSize:", Id, CGSize => size);
             msg!(image, c"autorelease", Id);
-            for (side, pixels) in [(36, super::helmet().to_vec()), (54, super::helmet_at(54))] {
+            for (side, pixels) in sides {
                 let rep = rgba_bitmap(side, side);
                 if rep.is_null() {
                     return null_mut();
@@ -303,7 +359,7 @@ mod native {
                 msg!(rep, c"setSize:", (), CGSize => size);
                 msg!(image, c"addRepresentation:", (), Id => rep);
             }
-            msg!(image, c"setTemplate:", (), ObjcBool => YES);
+            msg!(image, c"setTemplate:", (), ObjcBool => if in_control { NO } else { YES });
             image
         }
     }
@@ -314,7 +370,7 @@ mod native {
             availability: watch::Sender<TrayAvailability>,
         ) -> Option<Self> {
             unsafe {
-                let image = template();
+                let image = icon(false);
                 if image.is_null() {
                     return None;
                 }

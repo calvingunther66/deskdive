@@ -624,6 +624,7 @@ dependencies = [
  "cpal",
  "crossterm",
  "csv",
+ "deskdive-raster",
  "foreign-types",
  "futures",
  "hyper-util",
@@ -659,6 +660,13 @@ dependencies = [
  "x11rb",
  "xxhash-rust",
  "zbus",
+]
+
+[[package]]
+name = "deskdive-raster"
+version = "0.0.0"
+dependencies = [
+ "image",
 ]
 
 [[package]]
