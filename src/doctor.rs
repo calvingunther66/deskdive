@@ -248,9 +248,13 @@ const INPUT_FIX: &str = DISPLAY_FIX;
 /// macOS allows each program separately, so ask the daemon what it may do
 /// instead of testing this terminal. False if no daemon can say.
 #[cfg(target_os = "macos")]
-async fn daemon(report: &mut Report) -> bool {
-    use deskdive::daemon::{DaemonIpc, IpcResponse, LocalIpcClient};
-    let status = match LocalIpcClient::connect_default().status().await {
+async fn daemon(report: &mut Report, request: CaptureRequest) -> bool {
+    use deskdive::{
+        control::SessionState,
+        daemon::{DaemonIpc, IpcRequest, IpcResponse, LocalIpcClient},
+    };
+    let client = LocalIpcClient::connect_default();
+    let status = match client.status().await {
         Ok(IpcResponse::Status(status)) => status,
         Err(e)
             if !matches!(
@@ -298,6 +302,32 @@ async fn daemon(report: &mut Report) -> bool {
         };
         report.check(format!("Daemon {setting}"), allowed, detail, fix);
     }
+    if !access.screen_recording {
+        return true;
+    }
+    // Permission alone does not prove that pictures arrive. In any other state
+    // a look would disturb someone, or ask them for a new session.
+    if !matches!(
+        status.session.state,
+        SessionState::Ready | SessionState::Listening
+    ) {
+        report.check(
+            "Daemon capture",
+            true,
+            "not tested, because the session is stopped, paused or busy",
+            "",
+        );
+        return true;
+    }
+    let (ok, detail) = match client.request(IpcRequest::Observe(request)).await {
+        Ok(IpcResponse::Observation { bounds, .. }) => {
+            (true, format!("{}x{} picture", bounds.width, bounds.height))
+        }
+        Ok(IpcResponse::Error { message, .. }) => (false, message),
+        Ok(_) => (false, "unexpected reply".into()),
+        Err(error) => (false, error.to_string()),
+    };
+    report.check("Daemon capture", ok, detail, "deskdive daemon logs");
     true
 }
 
@@ -905,7 +935,7 @@ pub async fn run_with_options(
         ..Default::default()
     };
     #[cfg(target_os = "macos")]
-    let checked = daemon(&mut report).await;
+    let checked = daemon(&mut report, request.clone()).await;
     #[cfg(not(target_os = "macos"))]
     let checked = false;
     if !checked && let Err(e) = display(&mut report, hud, request).await {

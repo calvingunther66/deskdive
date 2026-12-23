@@ -43,6 +43,9 @@ echo '["AppIntent","AppShortcutsProvider","AppEnum","AppEntity","EntityQuery","D
   -Xfrontend -const-gather-protocols-file -Xfrontend "$work/protocols.json" \
   -o "$app/Contents/MacOS/DeskDive" "$source"/*.swift
 strip -x "$app/Contents/MacOS/DeskDive"
+# `deskdive listen` shows its panel with this copy. Outside Contents/MacOS it has
+# no bundle identity, so macOS never mistakes it for the app.
+cp "$app/Contents/MacOS/DeskDive" "$app/Contents/Helpers/DeskDiveFeed"
 
 ls "$PWD/$source"/*.swift >"$work/sources"
 echo "$PWD/$work/DeskDive.swiftconstvalues" >"$work/constvalues"
@@ -73,6 +76,7 @@ if [ -z "$identity" ]; then
   echo "No signing certificate: signing ad hoc." >&2
 fi
 codesign --force --identifier "$id.helper" --sign "$identity" "$app/Contents/Helpers/deskdive"
+codesign --force --identifier "$id.feed" --sign "$identity" "$app/Contents/Helpers/DeskDiveFeed"
 codesign --force --identifier "$id" --sign "$identity" "$app"
 codesign --verify --strict --deep "$app"
 

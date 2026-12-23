@@ -938,6 +938,52 @@ async fn pictures_are_limited_by_default_but_crops_come_from_the_full_capture() 
 }
 
 #[tokio::test]
+async fn cancelling_a_wait_in_progress_frees_the_desktop() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::time::{Duration, sleep, timeout};
+    for remote in [false, true] {
+        let io = Arc::new(Harness::default());
+        let control = io.start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let (server, client) = ipc_peer(&control, dir.path());
+        let task = spawn_ipc_server(client.endpoint(), server.clone()).unwrap();
+        let (peer, transport) = tokio::io::duplex(1 << 20);
+        let (reader, writer) = tokio::io::split(transport);
+        let reader = BufReader::new(reader);
+        let serving = if remote {
+            tokio::spawn(serve_rw_over_ipc(client, reader, writer))
+        } else {
+            tokio::spawn(serve_rw(control.clone(), reader, writer))
+        };
+        let (replies, mut requests) = tokio::io::split(peer);
+        let wait = call(1, "desktop_act", json!({"action":{"wait":{"secs":40}}}));
+        requests.write_all(&request_lines(&[wait])).await.unwrap();
+        // Long enough for the wait to reach the owner and start.
+        sleep(Duration::from_millis(500)).await;
+        let next = request_lines(&[
+            json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}),
+            call(2, "desktop_act", json!({"action":{"text":"next"}})),
+        ]);
+        requests.write_all(&next).await.unwrap();
+        let mut replies = BufReader::new(replies).lines();
+        let reply = timeout(Duration::from_secs(10), replies.next_line())
+            .await
+            .expect("the abandoned wait still holds the desktop");
+        let reply: Value = serde_json::from_str(&reply.unwrap().unwrap()).unwrap();
+        assert_eq!(reply["id"], 2);
+        assert_eq!(
+            reply["result"]["structuredContent"]["status"], "executed",
+            "{reply}"
+        );
+        assert_eq!(io.applied.lock().unwrap().len(), 1);
+        drop((requests, replies));
+        serving.await.unwrap().unwrap();
+        server.cancellation_token().cancel();
+        task.await.unwrap().unwrap();
+    }
+}
+
+#[tokio::test]
 async fn a_picture_from_before_a_daemon_restart_never_matches_a_new_one() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     let dir = tempfile::tempdir().unwrap();

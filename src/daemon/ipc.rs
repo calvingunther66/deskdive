@@ -146,6 +146,16 @@ impl IpcRequest {
         )
     }
 
+    fn waits(&self) -> bool {
+        match self {
+            Self::As { request, .. } => request.waits(),
+            Self::Submit { update, .. } | Self::SubmitWithOptions { update, .. } => {
+                matches!(update, Update::Ready(crate::control::Action::Wait(_)))
+            }
+            _ => false,
+        }
+    }
+
     fn submits(&self) -> bool {
         match self {
             Self::As { request, .. } => request.submits(),
@@ -428,7 +438,12 @@ async fn serve(
     // Keep the original v2 status shape and locale subset for legacy readers.
     let legacy_status_client = matches!(request, IpcRequest::Status);
     let shutdown = matches!(request, IpcRequest::Shutdown);
-    let mut response = server.request(request).await;
+    let waits = request.waits();
+    let mut response = tokio::select! {
+        response = server.request(request) => response,
+        // Nothing more is due from the client, so this means that it left.
+        _ = stream.read_u8(), if waits => return Ok(()),
+    };
     if legacy_status_client && let IpcResponse::Status(status) = &mut response {
         status.settings.locale = status.settings.legacy_locale();
         status.still_export = None;

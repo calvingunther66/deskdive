@@ -82,7 +82,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_: Notification) {
         if isFeed {
-            follow(Feed(.standardInput), VoiceModel(isFeed: true)) { NSApp.terminate(nil) }
+            let model = VoiceModel(isFeed: true)
+            follow(Feed(.standardInput), model) {
+                Task {
+                    // Leave time to read what went wrong.
+                    if case .failed = model.phase { try? await Task.sleep(for: .seconds(8)) }
+                    NSApp.terminate(nil)
+                }
+            }
         } else {
             settings = VoiceSettings { [weak self] in self?.hotKey() }
         }
@@ -95,7 +102,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldHandleReopen(_: NSApplication, hasVisibleWindows _: Bool) -> Bool {
-        talk()
+        if !isFeed { talk() }
         return false
     }
 
@@ -142,10 +149,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.transcriber = transcriber
             follow(transcriber.feed, model) { [weak model] in
                 // It explains itself before it stops, except after a crash.
-                guard let model, case .failed = model.phase else {
+                switch model?.phase {
+                case nil, .failed, .finished: break
+                default:
                     model?.receive(
                         FeedEvent(event: .error, text: "The transcriber quit. Try again."))
-                    return
                 }
             }
         } catch {
@@ -199,7 +207,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func finish() {
         stopListening()
-        model?.cancelCountdown()
+        model?.stopTimers()
         model = nil
         panel?.orderOut(nil)
         panel = nil

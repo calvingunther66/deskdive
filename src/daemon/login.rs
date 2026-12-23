@@ -43,17 +43,29 @@ fn agent(arguments: &[String], log: &str) -> String {
     )
 }
 
-fn launchctl(arguments: &[&str]) -> io::Result<()> {
+fn launchctl(arguments: &[&str]) -> io::Result<String> {
     let output = Command::new("/bin/launchctl").args(arguments).output()?;
     if output.status.success() {
-        return Ok(());
+        return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
     }
     let reason = String::from_utf8_lossy(&output.stderr);
     Err(io::Error::other(format!("launchctl: {}", reason.trim())))
 }
 
-/// `arguments` starts with the absolute path of the executable.
-pub fn enable(arguments: &[String], log: &str) -> io::Result<PathBuf> {
+/// The command in `launchctl print`, one argument to a line.
+fn runs(job: &str, arguments: &[String]) -> bool {
+    job.lines()
+        .map(str::trim)
+        .skip_while(|line| *line != "arguments = {")
+        .skip(1)
+        .take_while(|line| *line != "}")
+        .eq(arguments.iter().map(|argument| argument.trim()))
+}
+
+/// `arguments` starts with the absolute path of the executable. Also returns
+/// whether launchd uses them already. Replacing a loaded job would stop the
+/// daemon in the middle of its work, so otherwise they wait for the next login.
+pub fn enable(arguments: &[String], log: &str) -> io::Result<(PathBuf, bool)> {
     unsafe extern "C" {
         fn getuid() -> u32;
     }
@@ -61,10 +73,14 @@ pub fn enable(arguments: &[String], log: &str) -> io::Result<PathBuf> {
     std::fs::create_dir_all(path.parent().expect("agent directory"))?;
     std::fs::write(&path, agent(arguments, log))?;
     let domain = format!("gui/{}", unsafe { getuid() });
-    if launchctl(&["print", &format!("{domain}/{LABEL}")]).is_err() {
-        launchctl(&["bootstrap", &domain, &path.to_string_lossy()])?;
-    }
-    Ok(path)
+    let current = match launchctl(&["print", &format!("{domain}/{LABEL}")]) {
+        Ok(job) => runs(&job, arguments),
+        Err(_) => {
+            launchctl(&["bootstrap", &domain, &path.to_string_lossy()])?;
+            true
+        }
+    };
+    Ok((path, current))
 }
 
 /// Leaves a running daemon alone. False if it was not enabled.
@@ -78,6 +94,15 @@ pub fn disable() -> io::Result<bool> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_loaded_job_with_other_arguments_is_not_current() {
+        let job = "gui/501/x = {\n\tstate = running\n\n\tprogram = /b\n\targuments = {\n\t\t/b\n\t\tdaemon\n\t\trun\n\t}\n\tpid = 1\n}\n";
+        let words = |text: &str| text.split(' ').map(str::to_owned).collect::<Vec<_>>();
+        assert!(super::runs(job, &words("/b daemon run")));
+        assert!(!super::runs(job, &words("/b --config /c daemon run")));
+        assert!(!super::runs("", &words("/b daemon run")));
+    }
+
     #[test]
     fn launch_agent_is_a_valid_property_list_that_restarts_only_after_a_failure() {
         use std::{io::Write, process::*};

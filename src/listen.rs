@@ -93,7 +93,8 @@ enum Feed<'a> {
     },
 }
 
-/// Where the feed goes. A viewer that has gone away never stops the listening.
+/// Where the feed goes. A panel that has gone away never stops the listening.
+/// Without the reader of a `feed`, nobody would know that the microphone is on.
 enum Viewer {
     None,
     Stdout,
@@ -142,12 +143,14 @@ impl Viewer {
     }
 }
 
+/// A second copy of the app's program, outside its bundle identity. Otherwise
+/// macOS could send a request for the app to the panel.
 fn app_executable() -> Option<PathBuf> {
     let home = std::env::var_os("HOME").map(PathBuf::from);
     [home, Some("/".into())]
         .into_iter()
         .flatten()
-        .map(|root| root.join("Applications/DeskDive.app/Contents/MacOS/DeskDive"))
+        .map(|root| root.join("Applications/DeskDive.app/Contents/Helpers/DeskDiveFeed"))
         .find(|path| path.is_file())
 }
 
@@ -220,6 +223,11 @@ impl Gate {
             Some(None) => None,
         }
         .map(str::trim)
+    }
+
+    /// Without a wake phrase the conversation never ends.
+    fn must_close(&self, awake: bool) -> bool {
+        awake && self.wake.is_some() && self.open_until.is_some()
     }
 
     fn admit(&mut self, text: &str, started: Instant, now: Instant) -> Heard {
@@ -419,7 +427,7 @@ async fn listen(
                 microphone = audio.capture_16k();
                 last_frame = Instant::now();
             }
-            () = async { tokio::time::sleep_until(gate.open_until.unwrap()).await }, if awake && gate.open_until.is_some() && deadline.is_none() => {}
+            () = async { tokio::time::sleep_until(gate.open_until.unwrap()).await }, if gate.must_close(awake) && deadline.is_none() => {}
             _ = poll_access.tick(), if access != MicrophoneAccess::Granted => {
                 access = microphone_access();
                 match access {
@@ -436,6 +444,9 @@ async fn listen(
             () = async { tokio::time::sleep_until(deadline.unwrap()).await }, if deadline.is_some() => {}
         }
 
+        if options.feed && matches!(viewer, Viewer::None) {
+            return Ok(());
+        }
         let now = Instant::now();
         // Words appear while they are spoken, but only those meant for the agent.
         let live = utterance.so_far().and_then(|(text, started)| {
@@ -535,8 +546,10 @@ mod tests {
             Heard::StopListening
         );
 
+        assert!(gate.must_close(true));
         gate.wake = None;
         assert_eq!(gate.admit("Anything.", at(900), at(901)), say("Anything."));
+        assert!(gate.open_until.is_some() && !gate.must_close(true));
     }
 
     #[test]

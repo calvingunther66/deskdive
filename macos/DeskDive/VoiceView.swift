@@ -104,6 +104,7 @@ struct VoiceView: View {
         case .downloading: "Getting the speech model…"
         case .listening: model.isFeed ? "Go ahead." : "What should Claude do?"
         case .asleep: "Say “Hey Claude”"
+        case .finished: "Stopped listening"
         case .failed(.microphone): "DeskDive can’t hear you"
         case .failed(.claudeMissing): "The Claude app isn’t installed"
         case .failed(.other): "Transcription stopped"
@@ -118,6 +119,8 @@ struct VoiceView: View {
         case .listening where model.isSent: "Sent. Still listening."
         case .listening: "Listening"
         case .asleep: "Nothing is sent until you do"
+        case .finished where model.sendingAt != nil: "Opening Claude"
+        case .finished: "Stopped listening. Your words are ready to send."
         case .failed(.microphone): "Allow the microphone in System Settings"
         case .failed(.claudeMissing): "Install it from claude.com/download, then try again"
         case .failed(.other(let reason)): reason

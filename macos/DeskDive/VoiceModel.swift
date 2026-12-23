@@ -8,6 +8,8 @@ final class VoiceModel {
         case starting, downloading, listening
         /// `deskdive listen` is waiting for its wake phrase.
         case asleep
+        /// "Stop listening" was said. The words wait for a decision.
+        case finished
         case failed(Problem)
     }
 
@@ -40,6 +42,7 @@ final class VoiceModel {
 
     private var settled = ""
     private var countdown: Task<Void, Never>?
+    private var silenceTimer: Task<Void, Never>?
 
     init(isFeed: Bool = false) {
         self.isFeed = isFeed
@@ -75,9 +78,9 @@ final class VoiceModel {
                 text = settled
                 if sendsOnPause { startCountdown() }
             }
-        case .stopped: close()
+        case .stopped: finish()
         case .error:
-            cancelCountdown()
+            stopTimers()
             phase = .failed(
                 event.code == "microphone_denied"
                     ? .microphone : .other(event.text ?? "Transcription stopped."))
@@ -90,20 +93,37 @@ final class VoiceModel {
         sendingAt = nil
     }
 
+    func stopTimers() {
+        cancelCountdown()
+        silenceTimer?.cancel()
+        silenceTimer = nil
+    }
+
+    private func finish() {
+        stopTimers()
+        // The command itself is not part of the request.
+        text = settled
+        guard hasText else { return close() }
+        phase = .finished
+        if sendsOnPause { startCountdown() }
+    }
+
     /// Speaking again, or any key or button, stops it.
     private func startCountdown() {
         cancelCountdown()
         sendingAt = .now.addingTimeInterval(Self.graceSeconds)
-        after(Self.grace) { $0.send(.chat) }
+        countdown = after(Self.grace) { $0.send(.chat) }
     }
 
     private func closeAfterSilence() {
-        cancelCountdown()
-        after(Self.silence) { if !$0.hasText { $0.close() } }
+        silenceTimer?.cancel()
+        silenceTimer = after(Self.silence) { if !$0.hasText { $0.close() } }
     }
 
-    private func after(_ delay: Duration, _ act: @escaping @MainActor (VoiceModel) -> Void) {
-        countdown = Task { [weak self] in
+    private func after(
+        _ delay: Duration, _ act: @escaping @MainActor (VoiceModel) -> Void
+    ) -> Task<Void, Never> {
+        Task { [weak self] in
             try? await Task.sleep(for: delay)
             guard !Task.isCancelled, let self else { return }
             act(self)

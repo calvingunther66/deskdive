@@ -1605,9 +1605,19 @@ impl Owner {
                 } else {
                     None
                 };
-                let result = work
-                    .execute(update, instant, pin.as_ref(), before.as_mut())
-                    .await?;
+                // A wait holds up every other request, so it ends when the client
+                // that wanted it goes. Started input always runs to its end.
+                let abandoned = async {
+                    match reply.caller.as_mut() {
+                        Some(caller) if waits => caller.closed().await,
+                        _ => std::future::pending().await,
+                    }
+                };
+                let result = tokio::select! {
+                    biased;
+                    result = work.execute(update, instant, pin.as_ref(), before.as_mut()) => result?,
+                    () = abandoned => return Err(ModelError::Cancelled.into()),
+                };
                 if instant {
                     work.last = None;
                     return Ok(result);

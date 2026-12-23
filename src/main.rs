@@ -794,8 +794,11 @@ impl DaemonProcess for LocalDaemonProcess {
         }
         arguments.extend(self.hud_args.iter().cloned());
         arguments.extend(["daemon".into(), "run".into()]);
-        let path = login::enable(&arguments, &dir.join("daemon.log").to_string_lossy())?;
-        Ok(serde_json::json!({"changed": true, "path": path}))
+        let (path, current) = login::enable(&arguments, &dir.join("daemon.log").to_string_lossy())?;
+        if !current {
+            eprintln!("The new options apply from your next login.");
+        }
+        Ok(serde_json::json!({"changed": true, "path": path, "applied": current}))
     }
 
     fn logs(&self) -> io::Result<Vec<String>> {
