@@ -84,6 +84,46 @@ pub trait DaemonProcess {
     fn run(&self) -> futures::future::BoxFuture<'_, io::Result<()>>;
     fn start(&self) -> io::Result<u32>;
     fn logs(&self) -> io::Result<Vec<String>>;
+    /// Whether the system starts the daemon at login.
+    #[cfg(target_os = "macos")]
+    fn start_at_login(&self, _enable: bool) -> io::Result<Value> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}
+
+/// Why a daemon request failed, for people. Programs read the exit code.
+pub fn ipc_reason(result: &io::Result<IpcResponse>) -> Option<String> {
+    match result {
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            Some("The daemon is not running. Start it with `deskdive daemon start`.".into())
+        }
+        Err(e) => Some(e.to_string()),
+        // `ipc_output` prints this one itself.
+        Ok(IpcResponse::Error { code, message }) if code != "steer_timeout" => {
+            Some(message.clone())
+        }
+        Ok(_) => None,
+    }
+}
+
+fn failed(code: ExitStatusCode, error: impl ToString) -> ManagementError {
+    ManagementError {
+        detail: Some(error.to_string()),
+        ..code.into()
+    }
+}
+
+fn ipc_value(result: io::Result<IpcResponse>) -> Result<Value, ManagementError> {
+    let detail = ipc_reason(&result);
+    ipc_output(result).map_err(|code| ManagementError {
+        detail,
+        ..code.into()
+    })
 }
 pub fn ipc_output(result: io::Result<IpcResponse>) -> Result<Value, ExitStatusCode> {
     match result.map_err(|e| match e.kind() {
@@ -125,23 +165,28 @@ pub async fn dispatch_daemon(
     ipc: &dyn DaemonIpc,
     process: &dyn DaemonProcess,
     action: DaemonCommand,
-) -> Result<Value, ExitStatusCode> {
+) -> Result<Value, ManagementError> {
+    let failed = |e: io::Error| failed(ExitStatusCode::Runtime, e);
     match action {
-        DaemonCommand::Status => ipc_output(ipc.status().await),
-        DaemonCommand::Stop => ipc_output(ipc.request(IpcRequest::Shutdown).await),
+        DaemonCommand::Status => ipc_value(ipc.status().await),
+        DaemonCommand::Stop => ipc_value(ipc.request(IpcRequest::Shutdown).await),
         DaemonCommand::Start => process
             .start()
             .map(|pid| json!({"pid":pid}))
-            .map_err(|_| ExitStatusCode::Runtime),
+            .map_err(failed),
         DaemonCommand::Run => process
             .run()
             .await
             .map(|()| json!({"state":"stopped"}))
-            .map_err(|_| ExitStatusCode::Runtime),
+            .map_err(failed),
         DaemonCommand::Logs => process
             .logs()
             .map(|logs| json!({"logs":logs}))
-            .map_err(|_| ExitStatusCode::Runtime),
+            .map_err(failed),
+        #[cfg(target_os = "macos")]
+        DaemonCommand::Enable => process.start_at_login(true).map_err(failed),
+        #[cfg(target_os = "macos")]
+        DaemonCommand::Disable => process.start_at_login(false).map_err(failed),
     }
 }
 
@@ -162,13 +207,13 @@ pub async fn dispatch_management(
     let output = match cmd {
         Command::Daemon(action) => dispatch_daemon(ipc, process, action).await?,
         Command::Memory { action } => {
-            ipc_output(dispatch_memory(ipc, store, action.unwrap_or_default()).await)?
+            ipc_value(dispatch_memory(ipc, store, action.unwrap_or_default()).await)?
         }
         Command::Uplink { action } => {
-            ipc_output(dispatch_uplink(ipc, action.unwrap_or_default()).await)?
+            ipc_value(dispatch_uplink(ipc, action.unwrap_or_default()).await)?
         }
-        Command::Session(action) => ipc_output(dispatch_session(ipc, action).await)?,
-        Command::Record { action } => ipc_output(dispatch_record(ipc, action).await)?,
+        Command::Session(action) => ipc_value(dispatch_session(ipc, action).await)?,
+        Command::Record { action } => ipc_value(dispatch_record(ipc, action).await)?,
         Command::Usage { days } => {
             to_value(dispatch_usage(ledger, days).map_err(|_| ExitStatusCode::Runtime)?)?
         }
@@ -200,11 +245,11 @@ pub async fn dispatch_management(
                 Some(&std::env::current_exe().map_err(|_| ExitStatusCode::Runtime)?),
                 host_config.as_deref(),
             )
-            .map_err(|_| ExitStatusCode::Config)?,
+            .map_err(|e| failed(ExitStatusCode::Config, e))?,
         )?,
         Command::Disconnect { host, host_config } => to_value(
             dispatch_connect(host, None, host_config.as_deref())
-                .map_err(|_| ExitStatusCode::Config)?,
+                .map_err(|e| failed(ExitStatusCode::Config, e))?,
         )?,
         other => {
             cli.command = Some(other);

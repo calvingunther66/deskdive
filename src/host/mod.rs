@@ -269,7 +269,28 @@ pub enum HostError {
     Control(#[from] ControlError),
 }
 
+/// A client's own name, made safe to show. It is a label, never authority.
+fn client_label(name: &str) -> Option<String> {
+    let name: String = name
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || "-_.()/".contains(c) {
+                c
+            } else {
+                ' '
+            }
+        })
+        .collect();
+    let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+    let short: String = name.chars().take(32).collect();
+    (!short.is_empty()).then(|| short.trim_end().to_owned())
+}
+
 pub trait Host: Send + Sync {
+    /// Remember which client is asking. Returns whether the name changed.
+    fn identify(&self, _client: &str) -> bool {
+        false
+    }
     fn status(&self) -> BoxFuture<'_, Result<ControlStatus, HostError>>;
     fn observe(
         &self,

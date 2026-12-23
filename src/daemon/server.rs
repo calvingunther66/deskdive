@@ -8,7 +8,7 @@ use crate::{
         CommandOrigin, ControlError, ControlHandle, DesktopClaim, ExecutionMode,
         SessionResetOutcome, SessionResetReason, SessionState,
     },
-    desktop::DesktopBackend,
+    desktop::{DesktopBackend, DesktopError},
     host::{Host, HostError, HostObservation, LocalHost, ObserveResult},
     models::{BrainPlan, Catalog, RoutePlan},
     overlay::{
@@ -25,13 +25,20 @@ use std::{
     io,
     path::PathBuf,
     sync::Arc,
+    time::Duration,
 };
-use tokio::sync::{Mutex, watch};
+use tokio::{
+    sync::{Mutex, watch},
+    time::Instant,
+};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 mod jobs;
 use jobs::Job;
+
+/// Reading a week of history costs more than a step. Wait until steps stop.
+const SAVED_REFRESH: Duration = Duration::from_secs(3);
 
 #[derive(Clone)]
 pub struct DaemonServer(Arc<Resident>);
@@ -57,6 +64,8 @@ struct Resident {
     watcher: Option<Arc<Watcher>>,
     voice_device: Option<Arc<dyn crate::audio::AudioBackend>>,
     panel: std::sync::Mutex<QuickPanel>,
+    build: Option<String>,
+    hold: Option<PathBuf>,
 }
 
 struct GrantGuard {
@@ -77,6 +86,7 @@ impl From<HostError> for Failure {
             HostError::Busy(owner) => Self::Busy(owner),
             HostError::Blocked(_) => Self::Invalid("blocked"),
             HostError::Invalid(_) => Self::Invalid("invalid_request"),
+            HostError::Unavailable(reason) => Self::Unavailable(reason),
             _ => Self::Invalid("control_unavailable"),
         }
     }
@@ -87,6 +97,8 @@ type Response = Result<IpcResponse, Failure>;
 enum Failure {
     Busy(GrantOwner),
     Invalid(&'static str),
+    /// The desktop refused. The caller needs the reason, such as a permission.
+    Unavailable(String),
 }
 impl From<ControlError> for Failure {
     fn from(error: ControlError) -> Self {
@@ -95,6 +107,10 @@ impl From<ControlError> for Failure {
             ControlError::Blocked(_) => Self::Invalid("blocked"),
             ControlError::InvalidRequest(_) | ControlError::InvalidRoi { .. } => {
                 Self::Invalid("invalid_request")
+            }
+            ControlError::Desktop(DesktopError::Unavailable(reason)) => Self::Unavailable(reason),
+            ControlError::Desktop(error @ DesktopError::Backend(_)) => {
+                Self::Unavailable(error.to_string())
             }
             _ => Self::Invalid("control_unavailable"),
         }
@@ -117,6 +133,10 @@ impl From<Failure> for IpcResponse {
             Failure::Invalid(code) => Self::Error {
                 code: code.into(),
                 message: code.replace('_', " "),
+            },
+            Failure::Unavailable(message) => Self::Error {
+                code: "control_unavailable".into(),
+                message,
             },
         }
     }
@@ -253,7 +273,44 @@ impl DaemonServer {
             watcher: None,
             voice_device: None,
             panel: Default::default(),
+            build: std::env::current_exe()
+                .ok()
+                .and_then(|path| executable_build(&path)),
+            hold: None,
         })))
+    }
+
+    /// Keep a file at `path` while only a person may allow more work, so that a
+    /// daemon started after this one can begin stopped.
+    pub fn with_hold(mut self, path: PathBuf) -> Self {
+        Arc::get_mut(&mut self.0)
+            .expect("attach the hold before sharing the server")
+            .hold = Some(path);
+        self
+    }
+
+    fn hold_in(&self, state: SessionState) {
+        match state {
+            SessionState::Paused | SessionState::Terminated => self.hold(true),
+            SessionState::Ready | SessionState::Listening | SessionState::Running => {
+                self.hold(false);
+            }
+            SessionState::Editing | SessionState::Reviewing => {}
+        }
+    }
+
+    fn hold(&self, held: bool) {
+        let Some(path) = &self.0.hold else { return };
+        let result = if held {
+            std::fs::write(path, "")
+        } else {
+            std::fs::remove_file(path)
+        };
+        if let Err(e) = result
+            && e.kind() != io::ErrorKind::NotFound
+        {
+            tracing::warn!(%e, "Cannot record whether the session is stopped");
+        }
     }
 
     /// Attach the local operator's recorder before cloning the server.
@@ -338,13 +395,22 @@ impl DaemonServer {
                 let cancel = server.cancellation_token();
                 tokio::spawn(async move { watcher.run(cancel).await })
             });
+            // A request may have changed it before the subscription above.
+            if let Ok(status) = server.control().status().await {
+                server.hold_in(status.state);
+            }
+            server.load_saved().await;
             server.refresh_panel().await;
+            let mut saved_due = None;
             loop {
                 tokio::select! {
                     biased;
                     _ = server.0.cancel.cancelled() => break,
                     Some(action) = actions.next() => {
                         let urgent = matches!(action, PanelAction::Stop | PanelAction::Pause | PanelAction::Quit | PanelAction::TogglePanel);
+                        if action == PanelAction::TogglePanel {
+                            saved_due = Some(Instant::now());
+                        }
                         let target = server.clone();
                         let dispatch = async move {
                             if let IpcResponse::Error {code, ..} = target.panel_action(action).await {
@@ -366,6 +432,14 @@ impl DaemonServer {
                         }
                         Err(_) => watch_tray = false,
                     },
+                    () = async { tokio::time::sleep_until(saved_due.unwrap()).await }, if saved_due.is_some() => {
+                        saved_due = None;
+                        let target = server.clone();
+                        tokio::spawn(async move {
+                            target.load_saved().await;
+                            target.publish_panel(None);
+                        });
+                    }
                     Some(Ok(event)) = events.next() => server.permission_event(event).await,
                     Ok(()) = async { recording.as_mut().unwrap().changed().await }, if recording.is_some() => {
                         // Elapsed time changes every second. Reuse the trace and skin list.
@@ -376,6 +450,8 @@ impl DaemonServer {
                     }
                     change = changes.recv() => match change {
                         Ok(crate::control::SessionEvent::State(state)) => {
+                            server.hold_in(state);
+                            saved_due = Some(Instant::now() + SAVED_REFRESH);
                             if matches!(state, SessionState::Paused | SessionState::Terminated)
                                 && let Err(e) = server.cancel_active(None).await {
                                 tracing::error!(?e, "Failed to cancel active uplink");
@@ -442,51 +518,69 @@ impl DaemonServer {
                 .voice_device
                 .as_ref()
                 .map_or_else(Default::default, |a| a.voice_device_state()),
+            names_clients: true,
+            process: self.0.build.clone().map(|build| ProcessInfo {
+                build,
+                access: SystemAccess::current(),
+            }),
         })
     }
-    async fn refresh_panel(&self) {
-        if let Ok(s) = self.status().await {
-            let ledger = self.0.ledger.clone();
-            let root = self.0.root.clone();
-            let (last_trace, available_skins) = tokio::task::spawn_blocking(move || {
-                let last = ledger.latest_spatial_trace(7).unwrap_or_else(|e| {
-                    tracing::warn!(%e, "Cannot read replay history");
-                    None
-                });
-                let skins = SkinCatalog::new(&root)
-                    .and_then(|cat| cat.list_skins())
-                    .unwrap_or_else(|e| {
-                        tracing::warn!(%e, "Cannot list skins");
-                        Vec::new()
-                    });
-                (last, skins)
-            })
-            .await
-            .unwrap_or_else(|e| {
-                tracing::error!(%e, "Panel refresh aborted");
-                Default::default()
+
+    /// The session, if nothing uses or waits for this daemon.
+    pub async fn idle(&self) -> Option<crate::control::ControlStatus> {
+        let status = self.status().await.ok()?;
+        (status.session.state == SessionState::Ready
+            && status.grant_owner.is_none()
+            && status.active_jobs == 0
+            && !status.permission_pending
+            && !status.recording.is_active())
+        .then_some(status.session)
+    }
+
+    /// Read what the panel shows from disk, without publishing it.
+    async fn load_saved(&self) {
+        let ledger = self.0.ledger.clone();
+        let root = self.0.root.clone();
+        let (last_trace, available_skins) = tokio::task::spawn_blocking(move || {
+            let last = ledger.latest_spatial_trace(7).unwrap_or_else(|e| {
+                tracing::warn!(%e, "Cannot read replay history");
+                None
             });
-            self.publish_panel(Some(QuickPanel {
-                active_route: s.active_route,
-                active_jobs: s.active_jobs,
-                permission_pending: s.permission_pending,
-                session_state: Some(s.session.state),
-                available_skins,
-                last_trace,
-                settings: s.settings,
-                recording: s.recording,
-                watch: s.watch,
-                uplink_progress: None,
-            }));
+            let skins = SkinCatalog::new(&root)
+                .and_then(|cat| cat.list_skins())
+                .unwrap_or_else(|e| {
+                    tracing::warn!(%e, "Cannot list skins");
+                    Vec::new()
+                });
+            (last, skins)
+        })
+        .await
+        .unwrap_or_else(|e| {
+            tracing::error!(%e, "Panel refresh aborted");
+            Default::default()
+        });
+        let mut panel = self.0.panel.lock().unwrap();
+        panel.last_trace = last_trace;
+        panel.available_skins = available_skins;
+    }
+
+    async fn refresh_panel(&self) {
+        if let Ok(status) = self.status().await {
+            self.publish_panel(Some(status));
         }
     }
 
-    fn publish_panel(&self, refreshed: Option<QuickPanel>) {
+    fn publish_panel(&self, live: Option<DaemonStatus>) {
         let mut panel = self.0.panel.lock().unwrap();
-        if let Some(refreshed) = refreshed {
-            *panel = refreshed;
+        if let Some(live) = live {
+            panel.active_route = live.active_route;
+            panel.active_jobs = live.active_jobs;
+            panel.permission_pending = live.permission_pending;
+            panel.session_state = Some(live.session.state);
+            panel.settings = live.settings;
+            panel.recording = live.recording;
         }
-        // A full refresh may have waited for disk I/O while live data changed.
+        panel.client = self.0.host.client();
         panel.uplink_progress = self.latest_progress();
         panel.watch = self.watch_status();
         if let Some(recording) = &self.0.recording {
@@ -550,7 +644,21 @@ impl DaemonServer {
     }
 
     pub async fn request(&self, request: IpcRequest) -> IpcResponse {
+        let request = self.attribute(request);
         self.dispatch(request).await.unwrap_or_else(Into::into)
+    }
+
+    /// Show who is working. An unnamed controller must not keep the last name.
+    fn attribute(&self, request: IpcRequest) -> IpcRequest {
+        let (name, request) = match request {
+            IpcRequest::As { client, request } if request.can_name_client() => (client, *request),
+            request if request.takes_control() => (String::new(), request),
+            request => return request,
+        };
+        if self.0.host.identify(&name) {
+            self.publish_panel(None);
+        }
+        request
     }
     async fn dispatch(&self, request: IpcRequest) -> Response {
         use IpcRequest::*;
@@ -588,6 +696,7 @@ impl DaemonServer {
                     },
                 );
             }
+            As { .. } => return Err(Failure::Invalid("invalid_request")),
             SubmitCapabilities => return Ok(IpcResponse::SubmitCapabilities { options: true }),
             SubmitWithOptions {
                 envelope,
@@ -619,7 +728,10 @@ impl DaemonServer {
             }
             Resume => control.resume().await?,
             Stop => self.stop().await?,
-            Shutdown => return Ok(IpcResponse::Accepted),
+            Shutdown => {
+                self.hold(true);
+                return Ok(IpcResponse::Accepted);
+            }
             ResetSession => {
                 let job = self.0.job.lock().await;
                 if job.as_ref().is_some_and(|j| j.pending.is_some()) {
@@ -765,6 +877,7 @@ impl DaemonServer {
             }
             ShowAgentPermission => return self.show_permission().await.unwrap_or_else(Into::into),
             Quit => {
+                self.hold(true);
                 self.0.cancel.cancel();
                 return IpcResponse::Accepted;
             }
@@ -898,10 +1011,28 @@ impl DaemonServer {
         overlay.set_hud_anchor(s.hud_anchor);
         overlay.set_hud_style(s.hud_style);
         s.revision += 1;
+        self.load_saved().await;
         self.0.settings.send_replace(s.clone());
         self.refresh_panel().await;
         Ok(IpcResponse::Settings(s))
     }
+}
+
+#[cfg(target_os = "macos")]
+fn write_console_script(
+    path: &std::path::Path,
+    exe: &std::path::Path,
+    args: &[std::ffi::OsString],
+) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut script = String::from("#!/bin/sh\nexec");
+    for word in std::iter::once(exe.as_os_str()).chain(args.iter().map(AsRef::as_ref)) {
+        let word = word.to_str().ok_or(io::ErrorKind::InvalidInput)?;
+        script.push_str(&format!(" '{}'", word.replace('\'', r"'\''")));
+    }
+    script.push('\n');
+    std::fs::write(path, script)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
 }
 
 fn spawn_console(exe: &std::path::Path, config_path: &std::path::Path) -> bool {
@@ -926,16 +1057,24 @@ fn spawn_console(exe: &std::path::Path, config_path: &std::path::Path) -> bool {
     }
     #[cfg(target_os = "macos")]
     {
-        Command::new("open")
-            .args(["-a", "Terminal"])
-            .arg(exe)
-            .arg("--args")
-            .args(&ui_args)
+        // `open` gives --args to the terminal, not to the program it runs, so
+        // open a script. It also picks the person's own terminal.
+        let Some(script) = crate::config::default_config_dir()
+            .map(|root| root.join("run").join("console.command"))
+        else {
+            return false;
+        };
+        if let Err(e) = write_console_script(&script, exe, &ui_args) {
+            tracing::warn!(%e, "Cannot write the console script");
+            return false;
+        }
+        Command::new("/usr/bin/open")
+            .arg(&script)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .spawn()
-            .is_ok()
+            .status()
+            .is_ok_and(|status| status.success())
     }
     #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     {
@@ -964,4 +1103,15 @@ fn spawn_console(exe: &std::path::Path, config_path: &std::path::Path) -> bool {
         }
         false
     }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn the_console_script_passes_odd_paths_unchanged() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("console.command");
+    let odd = "it's $HOME & \"more\"";
+    write_console_script(&script, "/bin/echo".as_ref(), &["-n".into(), odd.into()]).unwrap();
+    let output = std::process::Command::new(&script).output().unwrap();
+    assert_eq!(String::from_utf8(output.stdout).unwrap(), odd);
 }

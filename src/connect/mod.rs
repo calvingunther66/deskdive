@@ -1,16 +1,30 @@
 //! Host-specific DeskDive MCP registration.
 use serde_json::{Value, json};
 use std::{
+    ffi::OsString,
     fs, io,
     io::Write,
     path::{Path, PathBuf},
 };
 use toml_edit::{DocumentMut, Item, Table};
 
+mod jsonc;
+
+/// Several clients can use the desktop through the resident daemon on a Mac.
+/// It also holds the screen permissions, so each client need not ask again.
+const SERVER_ARGS: &[&str] = if cfg!(target_os = "macos") {
+    &["mcp", "--shared"]
+} else {
+    &["mcp"]
+};
+/// Every argument list that DeskDive has ever registered.
+const KNOWN_ARGS: [&[&str]; 2] = [&["mcp"], &["mcp", "--shared"]];
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub enum HostKind {
     #[value(alias = "claude")]
     ClaudeCode,
+    ClaudeDesktop,
     Codex,
     #[value(name = "opencode", alias = "open-code")]
     OpenCode,
@@ -23,6 +37,8 @@ pub enum HostKind {
 #[serde(rename_all = "snake_case")]
 pub enum ConnectOutcome {
     Added,
+    /// An entry from an older DeskDive now has the current arguments.
+    Updated,
     AlreadyConnected,
     Removed,
     AlreadyDisconnected,
@@ -30,15 +46,58 @@ pub enum ConnectOutcome {
 
 impl HostKind {
     pub fn default_path(self) -> io::Result<PathBuf> {
-        Ok(std::env::home_dir()
-            .ok_or_else(|| io::Error::other("home directory unavailable"))?
-            .join(match self {
-                Self::ClaudeCode => ".claude.json",
-                Self::Codex => ".codex/config.toml",
-                Self::OpenCode => ".config/opencode/opencode.json",
-                Self::Cursor => ".cursor/mcp.json",
-                Self::Antigravity => ".gemini/config/mcp_config.json",
-            }))
+        let home =
+            std::env::home_dir().ok_or_else(|| io::Error::other("home directory unavailable"))?;
+        if self == Self::OpenCode {
+            let commented = home.join(".config/opencode/opencode.jsonc");
+            if commented.exists() {
+                return Ok(commented);
+            }
+        }
+        Ok(home.join(match self {
+            Self::ClaudeCode => ".claude.json",
+            Self::ClaudeDesktop if cfg!(target_os = "macos") => {
+                "Library/Application Support/Claude/claude_desktop_config.json"
+            }
+            Self::ClaudeDesktop if cfg!(windows) => {
+                "AppData/Roaming/Claude/claude_desktop_config.json"
+            }
+            Self::ClaudeDesktop => ".config/Claude/claude_desktop_config.json",
+            Self::Codex => ".codex/config.toml",
+            Self::OpenCode => ".config/opencode/opencode.json",
+            Self::Cursor => ".cursor/mcp.json",
+            Self::Antigravity => ".gemini/config/mcp_config.json",
+        }))
+    }
+
+    /// Where a JSON configuration keeps the entry. Codex uses TOML.
+    fn json_path(self) -> &'static [&'static str] {
+        match self {
+            Self::OpenCode => &["mcp", "servers", "deskdive"],
+            _ => &["mcpServers", "deskdive"],
+        }
+    }
+
+    fn json_entry(self, command: &str, args: &[&str]) -> Value {
+        match self {
+            Self::OpenCode => {
+                let command: Vec<_> = [command].iter().chain(args).copied().collect();
+                json!({"type":"local","command":command})
+            }
+            _ => json!({"command":command,"args":args}),
+        }
+    }
+
+    /// The configuration to paste for a server started with this command.
+    pub fn snippet(self, command: &str, args: &[&str]) -> io::Result<String> {
+        if self == Self::Codex {
+            return Ok(edit_toml("", Some((command, args)))?.0.unwrap_or_default());
+        }
+        let nested = self.json_path().iter().rev().fold(
+            self.json_entry(command, args),
+            |value, key| json!({*key: value}),
+        );
+        Ok(serde_json::to_string_pretty(&nested)? + "\n")
     }
 }
 pub fn connect(
@@ -59,32 +118,70 @@ pub fn disconnect(
     update(host, None, config_path_override)
 }
 fn update(host: HostKind, binary: Option<&str>, path: Option<&Path>) -> io::Result<ConnectOutcome> {
-    let path = match path {
+    let given = match path {
         Some(p) => p.to_owned(),
         None => host.default_path()?,
     };
-    let original = match fs::read_to_string(&path) {
-        Ok(s) => Some(s),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-        Err(e) => return Err(e),
+    // Dotfiles are often symlinks. Replace the file, not the link.
+    let path = if given.is_symlink() {
+        fs::canonicalize(&given)?
+    } else {
+        given.clone()
     };
-    let next = match host {
-        HostKind::Codex => edit_toml(original.as_deref().unwrap_or(""), binary)?,
-        HostKind::OpenCode => edit_opencode_json(original.as_deref().unwrap_or("{}"), binary)?,
-        HostKind::ClaudeCode | HostKind::Cursor | HostKind::Antigravity => {
-            edit_json(original.as_deref().unwrap_or("{}"), "mcpServers", binary)?
+    let server = binary.map(|command| (command, SERVER_ARGS));
+    // Claude Code rewrites its file while it runs. Never undo what it wrote.
+    for _ in 0..5 {
+        let original = read(&path)?;
+        let raw = original.as_deref().unwrap_or_default();
+        let (next, outcome) = match host {
+            HostKind::Codex => edit_toml(raw, server),
+            _ => edit_json(host, raw, server),
         }
-    };
-    let Some(next) = next else {
-        return Ok(if binary.is_some() {
-            ConnectOutcome::AlreadyConnected
-        } else {
-            ConnectOutcome::AlreadyDisconnected
-        });
-    };
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+        .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
+        let Some(next) = next else {
+            return Ok(outcome);
+        };
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let permissions = match &original {
+            Some(original) => {
+                replace(&backup_path(&given), original, None, || Ok(true))?;
+                Some(fs::metadata(&path)?.permissions())
+            }
+            None => None,
+        };
+        if replace(&path, &next, permissions, || Ok(read(&path)? == original))? {
+            return Ok(outcome);
+        }
     }
+    Err(io::Error::other(
+        "another program keeps changing the configuration; quit it and try again",
+    ))
+}
+
+fn read(path: &Path) -> io::Result<Option<String>> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn backup_path(path: &Path) -> PathBuf {
+    let mut name = path.file_name().map(OsString::from).unwrap_or_default();
+    name.push(".deskdive.bak");
+    path.with_file_name(name)
+}
+
+/// Swap in the whole file at once, if `still_valid` agrees at the last moment.
+/// These files can hold keys, so a new one is private.
+fn replace(
+    path: &Path,
+    text: &str,
+    permissions: Option<fs::Permissions>,
+    still_valid: impl FnOnce() -> io::Result<bool>,
+) -> io::Result<bool> {
     let tmp = path.with_extension(uuid::Uuid::new_v4().to_string());
     let mut opts = fs::OpenOptions::new();
     #[cfg(unix)]
@@ -94,24 +191,24 @@ fn update(host: HostKind, binary: Option<&str>, path: Option<&Path>) -> io::Resu
     }
     let mut f = opts.write(true).create_new(true).open(&tmp)?;
     let result = (|| {
-        if original.is_some() {
-            f.set_permissions(fs::metadata(&path)?.permissions())?;
+        if let Some(permissions) = permissions {
+            f.set_permissions(permissions)?;
         }
-        f.write_all(next.as_bytes())?;
+        f.write_all(text.as_bytes())?;
         f.sync_all()?;
         drop(f);
-        fs::rename(&tmp, &path)
+        if !still_valid()? {
+            return Ok(false);
+        }
+        fs::rename(&tmp, path)?;
+        Ok(true)
     })();
-    if result.is_err() {
+    if !matches!(result, Ok(true)) {
         let _ = fs::remove_file(tmp);
     }
-    result?;
-    Ok(if binary.is_some() {
-        ConnectOutcome::Added
-    } else {
-        ConnectOutcome::Removed
-    })
+    result
 }
+
 fn our_executable(command: &str) -> bool {
     // Only the absolute command emitted by this installation is ours. A
     // wrapper can share both its basename and its arguments with DeskDive.
@@ -119,28 +216,32 @@ fn our_executable(command: &str) -> bool {
     path.is_absolute() && std::env::current_exe().is_ok_and(|exe| exe == path)
 }
 
-fn is_managed_standard(entry: &Value) -> bool {
-    entry.as_object().is_some_and(|obj| {
-        obj.len() == 2
-            && obj
-                .get("command")
-                .and_then(Value::as_str)
-                .is_some_and(our_executable)
-            && obj.get("args") == Some(&json!(["mcp"]))
-    })
+fn known_args(args: &[&str]) -> bool {
+    KNOWN_ARGS.contains(&args)
 }
 
-fn is_managed_opencode(entry: &Value) -> bool {
-    entry.as_object().is_some_and(|obj| {
-        obj.len() == 2
-            && obj.get("type") == Some(&json!("local"))
-            && obj
-                .get("command")
-                .and_then(Value::as_array)
-                .is_some_and(|arr| {
-                    arr.len() == 2 && arr[0].as_str().is_some_and(our_executable) && arr[1] == "mcp"
-                })
-    })
+fn is_managed_json(host: HostKind, entry: &Value) -> bool {
+    let words = |value: &Value| -> Option<Vec<String>> {
+        value
+            .as_array()?
+            .iter()
+            .map(|word| word.as_str().map(str::to_owned))
+            .collect()
+    };
+    let parts = match host {
+        HostKind::OpenCode => words(&entry["command"]),
+        _ => entry["command"]
+            .as_str()
+            .zip(words(&entry["args"]))
+            .map(|(command, args)| [vec![command.to_owned()], args].concat()),
+    };
+    let Some(parts) = parts else { return false };
+    let parts: Vec<_> = parts.iter().map(String::as_str).collect();
+    let [command, args @ ..] = parts.as_slice() else {
+        return false;
+    };
+    // Any other key, such as env, is the person's own.
+    our_executable(command) && known_args(args) && *entry == host.json_entry(command, args)
 }
 
 fn is_managed_toml(item: &Item) -> bool {
@@ -150,112 +251,86 @@ fn is_managed_toml(item: &Item) -> bool {
                 .and_then(Item::as_str)
                 .is_some_and(our_executable)
             && t.get("args")
-                .and_then(Item::as_value)
-                .and_then(toml_edit::Value::as_array)
-                .is_some_and(|arr| {
-                    arr.len() == 1 && arr.get(0).and_then(|v| v.as_str()) == Some("mcp")
+                .and_then(Item::as_array)
+                .and_then(|args| {
+                    args.iter()
+                        .map(|arg| arg.as_str())
+                        .collect::<Option<Vec<_>>>()
                 })
+                .is_some_and(|args| known_args(&args))
     })
 }
 
-fn edit_json(raw: &str, key: &str, binary: Option<&str>) -> io::Result<Option<String>> {
-    let mut root: Value = serde_json::from_str(raw)?;
-    let map = root.as_object_mut().ok_or(io::ErrorKind::InvalidData)?;
-    if let Some(command) = binary {
-        let servers = map
-            .entry(key)
-            .or_insert_with(|| json!({}))
-            .as_object_mut()
-            .ok_or(io::ErrorKind::InvalidData)?;
-        if servers.contains_key("deskdive") {
-            return Ok(None);
-        }
-        servers.insert("deskdive".into(), json!({"command":command,"args":["mcp"]}));
-    } else {
-        let Some(servers) = map.get_mut(key).and_then(Value::as_object_mut) else {
-            return Ok(None);
-        };
-        if !servers.get("deskdive").is_some_and(is_managed_standard) {
-            return Ok(None);
-        }
-        servers.remove("deskdive");
-        if servers.is_empty() {
-            map.remove(key);
-        }
+type Server<'a> = (&'a str, &'a [&'a str]);
+/// The new text, or None when nothing has to change.
+type Edited = (Option<String>, ConnectOutcome);
+
+fn edit_json(host: HostKind, raw: &str, server: Option<Server>) -> io::Result<Edited> {
+    use ConnectOutcome::*;
+    let raw = if raw.trim().is_empty() { "{}\n" } else { raw };
+    let root = jsonc::parse(raw)?;
+    if !root.is_object() {
+        return Err(io::ErrorKind::InvalidData.into());
     }
-    Ok(Some(serde_json::to_string_pretty(&root)? + "\n"))
+    let path = host.json_path();
+    let current = path.iter().try_fold(&root, |value, key| value.get(key));
+    let ours = current.is_some_and(|entry| is_managed_json(host, entry));
+    Ok(match server {
+        Some((command, args)) => {
+            let entry = host.json_entry(command, args);
+            match current {
+                None => (Some(jsonc::set(raw, path, &entry)?), Added),
+                Some(old) if ours && *old != entry => {
+                    (Some(jsonc::set(raw, path, &entry)?), Updated)
+                }
+                Some(_) => (None, AlreadyConnected),
+            }
+        }
+        None if ours => (Some(jsonc::remove(raw, path)?), Removed),
+        None => (None, AlreadyDisconnected),
+    })
 }
 
-fn edit_opencode_json(raw: &str, binary: Option<&str>) -> io::Result<Option<String>> {
-    let mut root: Value = serde_json::from_str(raw)?;
-    let map = root.as_object_mut().ok_or(io::ErrorKind::InvalidData)?;
-    if let Some(command) = binary {
-        let mcp = map
-            .entry("mcp")
-            .or_insert_with(|| json!({}))
-            .as_object_mut()
-            .ok_or(io::ErrorKind::InvalidData)?;
-        let servers = mcp
-            .entry("servers")
-            .or_insert_with(|| json!({}))
-            .as_object_mut()
-            .ok_or(io::ErrorKind::InvalidData)?;
-        if servers.contains_key("deskdive") {
-            return Ok(None);
-        }
-        servers.insert(
-            "deskdive".into(),
-            json!({"type":"local","command":[command,"mcp"]}),
-        );
-    } else {
-        let Some(mcp) = map.get_mut("mcp").and_then(Value::as_object_mut) else {
-            return Ok(None);
-        };
-        let Some(servers) = mcp.get_mut("servers").and_then(Value::as_object_mut) else {
-            return Ok(None);
-        };
-        if !servers.get("deskdive").is_some_and(is_managed_opencode) {
-            return Ok(None);
-        }
-        servers.remove("deskdive");
-        if servers.is_empty() {
-            mcp.remove("servers");
-        }
-        if mcp.is_empty() {
-            map.remove("mcp");
-        }
-    }
-    Ok(Some(serde_json::to_string_pretty(&root)? + "\n"))
-}
-
-fn edit_toml(raw: &str, binary: Option<&str>) -> io::Result<Option<String>> {
+fn edit_toml(raw: &str, server: Option<Server>) -> io::Result<Edited> {
+    use ConnectOutcome::*;
     let mut doc = raw
         .parse::<DocumentMut>()
-        .map_err(|_| io::ErrorKind::InvalidData)?;
-    if let Some(command) = binary {
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let outcome = if let Some((command, args)) = server {
+        let args = toml_edit::value(args.iter().copied().collect::<toml_edit::Array>());
         let servers = doc
             .entry("mcp_servers")
             .or_insert(Item::Table(Table::new()))
             .as_table_like_mut()
             .ok_or(io::ErrorKind::InvalidData)?;
-        if servers.contains_key("deskdive") {
-            return Ok(None);
+        if let Some(entry) = servers.get_mut("deskdive") {
+            let current = entry.get("args").map(|args| args.to_string());
+            if !is_managed_toml(entry) || current.is_some_and(|old| old.trim() == args.to_string())
+            {
+                return Ok((None, AlreadyConnected));
+            }
+            entry["args"] = args;
+            Updated
+        } else {
+            let mut entry = Table::new();
+            entry["command"] = toml_edit::value(command);
+            entry["args"] = args;
+            servers.insert("deskdive", Item::Table(entry));
+            Added
         }
-        let mut entry = Table::new();
-        entry["command"] = toml_edit::value(command);
-        entry["args"] = toml_edit::value(["mcp"].into_iter().collect::<toml_edit::Array>());
-        servers.insert("deskdive", Item::Table(entry));
     } else {
-        let Some(servers) = doc.get_mut("mcp_servers").and_then(Item::as_table_like_mut) else {
-            return Ok(None);
+        let Some(servers) = doc
+            .get_mut("mcp_servers")
+            .and_then(Item::as_table_like_mut)
+            .filter(|servers| servers.get("deskdive").is_some_and(is_managed_toml))
+        else {
+            return Ok((None, AlreadyDisconnected));
         };
-        if !servers.get("deskdive").is_some_and(is_managed_toml) {
-            return Ok(None);
-        }
         servers.remove("deskdive");
         if servers.is_empty() {
             doc.remove("mcp_servers");
         }
-    }
-    Ok(Some(doc.to_string()))
+        Removed
+    };
+    Ok((Some(doc.to_string()), outcome))
 }

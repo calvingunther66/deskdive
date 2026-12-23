@@ -48,6 +48,25 @@ fn help_describes_all_four_commands_and_their_options() {
 }
 
 #[test]
+fn every_visible_command_and_option_explains_itself() {
+    use clap::CommandFactory;
+    fn check(command: &clap::Command, path: &str) {
+        assert!(command.get_about().is_some(), "{path} has no description");
+        for arg in command.get_arguments().filter(|a| !a.is_hide_set()) {
+            assert!(
+                arg.get_help().is_some(),
+                "{path} {} has no help",
+                arg.get_id()
+            );
+        }
+        for sub in command.get_subcommands() {
+            check(sub, &format!("{path} {}", sub.get_name()));
+        }
+    }
+    check(&deskdive::cli::Cli::command(), "deskdive");
+}
+
+#[test]
 fn dev_trace_conflicts_with_json_on_either_side_of_run() {
     for args in [["run", "--dev", "--json"], ["--json", "run", "--dev"]] {
         let output = Command::new(BIN).args(args).output().unwrap();
@@ -95,6 +114,50 @@ fn printed_mcp_config_preserves_headless_without_starting_a_session() {
         config["mcp"]["servers"]["deskdive"]["command"],
         serde_json::json!([std::fs::canonicalize(BIN).unwrap(), "mcp", "--headless"])
     );
+}
+
+#[test]
+fn printed_mcp_config_matches_the_chosen_client() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        Command::new(BIN)
+            .args(args)
+            .env("HOME", dir.path())
+            .env("USERPROFILE", dir.path())
+            .env_remove("DESKDIVE_SESSION")
+            .output()
+            .unwrap()
+    };
+    let program = std::fs::canonicalize(BIN).unwrap();
+    let entry = serde_json::json!({"command":program, "args":["mcp", "--shared"]});
+    let output = run(&[
+        "mcp",
+        "--shared",
+        "--print-config",
+        "--host",
+        "claude-desktop",
+    ]);
+    let config: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(config, serde_json::json!({"mcpServers":{"deskdive":entry}}));
+    let output = run(&["mcp", "--shared", "--print-config", "--host", "codex"]);
+    let config: serde_json::Value =
+        toml::from_str(std::str::from_utf8(&output.stdout).unwrap()).unwrap();
+    assert_eq!(
+        config,
+        serde_json::json!({"mcp_servers":{"deskdive":entry}})
+    );
+    // On a Mac the clients share the daemon, as after `connect`.
+    let output = run(&["mcp", "--print-config", "--host", "claude-desktop"]);
+    let config: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        config["mcpServers"]["deskdive"]["args"]
+            .as_array()
+            .unwrap()
+            .contains(&"--shared".into()),
+        cfg!(target_os = "macos")
+    );
+    // Without --print-config it would be ignored, so refuse it.
+    assert_eq!(run(&["mcp", "--host", "codex"]).status.code(), Some(2));
 }
 
 #[test]
@@ -606,6 +669,28 @@ fn json_doctor_keeps_machine_output_clean_and_suggests_single_line_fixes() {
             assert!(suggestions.contains(&check["fix"]));
         }
     }
+}
+
+#[test]
+fn commands_without_a_daemon_say_how_to_start_it() {
+    let home = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        Command::new(BIN)
+            .args(args)
+            .env("HOME", home.path())
+            .env("USERPROFILE", home.path())
+            .output()
+            .unwrap()
+    };
+    let output = run(&["daemon", "status"]);
+    let text = String::from_utf8_lossy(&output.stderr);
+    assert!(text.contains("daemon is not running") && text.contains("deskdive daemon start"));
+    let json = run(&["--json", "daemon", "status"]);
+    assert_eq!(json.status.code(), output.status.code());
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&json.stdout).unwrap(),
+        serde_json::json!({"ok":false,"error":"unavailable","detail":"error: unavailable"})
+    );
 }
 
 #[test]
@@ -2627,6 +2712,7 @@ mod terminal_contracts {
             "daemon logs",
             "daemon status",
             "connect codex",
+            "connect claude-desktop",
             "connect antigravity",
             "disconnect cursor",
             "disconnect agy",
@@ -2700,6 +2786,7 @@ mod terminal_contracts {
     fn registration_round_trip() {
         for host in [
             HostKind::ClaudeCode,
+            HostKind::ClaudeDesktop,
             HostKind::Codex,
             HostKind::Cursor,
             HostKind::OpenCode,
@@ -2721,6 +2808,12 @@ mod terminal_contracts {
             };
             let exe = std::env::current_exe().unwrap();
             let program = exe.to_str().unwrap();
+            let args: &[&str] = if cfg!(target_os = "macos") {
+                &["mcp", "--shared"]
+            } else {
+                &["mcp"]
+            };
+            let command: Vec<_> = [program].iter().chain(args).copied().collect();
             let change = |add: bool| {
                 dispatch_connect(host, add.then_some(exe.as_path()), Some(&path)).unwrap()
             };
@@ -2732,20 +2825,20 @@ mod terminal_contracts {
             if host == HostKind::Codex {
                 let cfg = toml::from_str::<toml::Value>(&registered).unwrap();
                 let d = &cfg["mcp_servers"]["deskdive"];
-                assert_eq!(d["args"][0].as_str(), Some("mcp"));
+                assert_eq!(d["args"], toml::Value::try_from(args).unwrap());
                 assert_eq!(d["command"].as_str(), Some(program));
             } else if host == HostKind::OpenCode {
                 let cfg: serde_json::Value = serde_json::from_str(&registered).unwrap();
                 assert_eq!(
                     cfg["mcp"]["servers"]["deskdive"],
-                    serde_json::json!({"type":"local","command":[program,"mcp"]})
+                    serde_json::json!({"type":"local","command":command})
                 );
                 assert_eq!(cfg["env"]["ANTHROPIC_BASE_URL"], "private");
             } else {
                 let cfg: serde_json::Value = serde_json::from_str(&registered).unwrap();
                 assert_eq!(
                     cfg[section]["deskdive"],
-                    serde_json::json!({"command":program,"args":["mcp"]})
+                    serde_json::json!({"command":program,"args":args})
                 );
                 assert_eq!(cfg["env"]["ANTHROPIC_BASE_URL"], "private");
             }
@@ -2754,12 +2847,34 @@ mod terminal_contracts {
             assert_eq!(change(false), Removed);
             assert_eq!(change(false), AlreadyDisconnected);
             let restored = fs::read_to_string(&path).unwrap();
-            if host == HostKind::Codex {
-                assert_eq!(restored, raw);
+            assert_eq!(restored, raw);
+            assert_eq!(
+                fs::read_to_string(temp.path().join("config.deskdive.bak")).unwrap(),
+                registered
+            );
+
+            // What an older DeskDive wrote is brought up to date.
+            let older = if host == HostKind::Codex {
+                format!("[mcp_servers.deskdive]\ncommand = '{program}'\nargs = [\"mcp\"]\n")
+            } else if host == HostKind::OpenCode {
+                serde_json::json!({"mcp":{"servers":{"deskdive":{"type":"local","command":[program,"mcp"]}}}}).to_string()
             } else {
-                let parse = |s: &str| serde_json::from_str::<serde_json::Value>(s).unwrap();
-                assert_eq!(parse(&restored), parse(&raw));
-            }
+                serde_json::json!({section:{"deskdive":{"command":program,"args":["mcp"]}}})
+                    .to_string()
+            };
+            fs::write(&path, &older).unwrap();
+            let expected = if args.len() == 2 {
+                Updated
+            } else {
+                AlreadyConnected
+            };
+            assert_eq!(change(true), expected);
+            assert_eq!(change(true), AlreadyConnected);
+            assert_eq!(
+                fs::read_to_string(&path).unwrap().contains("--shared"),
+                args.len() == 2
+            );
+            assert_eq!(change(false), Removed);
             fs::write(&path, "[").unwrap();
             assert!(dispatch_connect(host, Some(Path::new("bin")), Some(&path)).is_err());
             assert_eq!(fs::read_to_string(&path).unwrap(), "[");
@@ -2789,6 +2904,43 @@ mod terminal_contracts {
                 .unwrap()
                 .ends_with(Path::new(".gemini").join("config").join("mcp_config.json"))
         );
+    }
+    #[cfg(unix)]
+    #[test]
+    fn registration_follows_a_symlink_and_keeps_comments_and_privacy() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("dotfiles.json");
+        let link = temp.path().join("claude.json");
+        let raw = "{\n  // my key\n  \"token\": \"private\",\n  \"alpha\": 1\n}\n";
+        fs::write(&target, raw).unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
+        symlink(&target, &link).unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let connect = |add: bool| {
+            dispatch_connect(
+                HostKind::ClaudeCode,
+                add.then_some(exe.as_path()),
+                Some(&link),
+            )
+        };
+        assert_eq!(connect(true).unwrap(), Added);
+        assert!(link.is_symlink());
+        let registered = fs::read_to_string(&target).unwrap();
+        assert!(
+            registered.starts_with("{\n  // my key\n  \"token\": \"private\",\n  \"alpha\": 1,\n")
+        );
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&target), 0o644);
+        let backup = temp.path().join("claude.json.deskdive.bak");
+        assert_eq!(fs::read_to_string(&backup).unwrap(), raw);
+        assert_eq!(mode(&backup), 0o600);
+        assert_eq!(connect(false).unwrap(), Removed);
+        assert_eq!(fs::read_to_string(&target).unwrap(), raw);
+
+        fs::remove_file(&target).unwrap();
+        assert!(connect(true).is_err(), "a broken link must not be replaced");
+        assert!(link.is_symlink());
     }
     #[derive(Default)]
     struct Recorder(Mutex<Vec<IpcRequest>>);

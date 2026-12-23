@@ -175,6 +175,7 @@ fn connected(app: &mut Console, nonce: uuid::Uuid, revision: u64, locale: Locale
             execution_epoch: Default::default(),
             grant_owner: None,
             pause_cause: None,
+            last_review: None,
         },
         grant_owner: None,
         settings: RuntimeSettings {
@@ -193,6 +194,8 @@ fn connected(app: &mut Console, nonce: uuid::Uuid, revision: u64, locale: Locale
         }),
         recording: Default::default(),
         voice_device: Default::default(),
+        names_clients: false,
+        process: None,
     };
     app.receive(&StatusCurrent, Ok(Status(status)))
 }
@@ -482,6 +485,95 @@ fn still_notices_are_passive_localized_and_end_with_the_snapshot() {
         assert_eq!(app.handle(Enter), Action::None);
         assert_eq!(app.handle(Char('x')), Action::Request(IpcRequest::Stop));
     }
+}
+
+#[test]
+fn live_names_who_acts_and_hides_rows_that_do_not_apply() {
+    use deskdive::{
+        control::GrantOwner,
+        daemon::{ProcessInfo, SystemAccess},
+    };
+    let (_dir, _path, mut app) = fixture("");
+    connected(&mut app, uuid::Uuid::new_v4(), 1, Locale::En);
+    let idle = draw(&app, 80, 24);
+    assert!(idle.contains("Acting now         No one"), "{idle}");
+    for absent in ["ACP", "Mic on", "[u]"] {
+        assert!(!idle.contains(absent), "{idle}");
+    }
+    let column = |label: &str, value: &str| {
+        let line = idle.lines().find(|line| line.contains(label)).unwrap();
+        line.find(value).unwrap()
+    };
+    assert_eq!(column("[m]", "Standard"), column("[c]", "Standard"));
+    assert_eq!(column("Acting", "No one"), column("Active", "Studio"));
+
+    let mut data = app.status.clone().unwrap();
+    data.process = Some(ProcessInfo {
+        build: String::new(),
+        access: Some(SystemAccess {
+            screen_recording: false,
+            accessibility: true,
+        }),
+    });
+    data.grant_owner = Some(GrantOwner::Mcp);
+    data.active_jobs = 1;
+    data.settings.muted = true;
+    app.receive(&StatusCurrent, Ok(Status(data)));
+    let busy = draw(&app, 80, 24);
+    let access = "Not allowed in System Settings: Screen Recording";
+    for present in [access, "Agent (MCP)", "ACP 1", "Mic off", "[u] Unmute mic"] {
+        assert!(busy.contains(present), "{busy}");
+    }
+}
+
+#[test]
+fn an_unknown_background_still_gets_a_hierarchy_from_the_terminal_theme() {
+    use ratatui::style::{Color, Modifier};
+    let (_dir, _path, mut app) = fixture("");
+    connected(&mut app, uuid::Uuid::new_v4(), 1, Locale::En);
+    let mut data = app.status.clone().unwrap();
+    data.session.state = SessionState::Paused;
+    app.receive(&StatusCurrent, Ok(Status(data)));
+    for no_color in [false, true] {
+        app.display.no_color = no_color;
+        let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        term.draw(|f| app.render(f)).unwrap();
+        let buffer = term.backend().buffer();
+        let row = screen(&term)
+            .lines()
+            .position(|line| line.contains("|| Paused"))
+            .unwrap() as u16;
+        let (paused, footer) = (&buffer[(2, row)], &buffer[(2, 23)]);
+        let warned = if no_color {
+            Color::Reset
+        } else {
+            Color::Yellow
+        };
+        assert_eq!(paused.fg, warned);
+        assert!(paused.modifier.contains(Modifier::BOLD));
+        assert_eq!(footer.modifier.contains(Modifier::DIM), !no_color);
+    }
+}
+
+#[test]
+fn paste_accepts_a_copied_line_and_says_why_it_refuses_more() {
+    let (_dir, _path, mut app) = fixture("");
+    app.paste("no\neditor");
+    assert_eq!(app.notice, None);
+    connected(&mut app, uuid::Uuid::new_v4(), 1, Locale::En);
+    keys(
+        &mut app,
+        &[Char('4'), Home, Down, Down, Down, Down, Enter, Enter],
+    );
+    app.paste("/tmp/one\r\n");
+    assert_eq!(app.notice, None);
+    app.paste("two\nthree");
+    assert_eq!(app.notice, Some(MsgKey::TuiPasteRejected));
+    let text = draw(&app, 80, 24);
+    assert!(
+        text.contains("/tmp/one_") && !text.contains("two"),
+        "{text}"
+    );
 }
 
 #[test]

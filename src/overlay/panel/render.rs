@@ -1,17 +1,17 @@
 //! Shape at device scale, lay out the rows, then crop pixels and hits to one viewport.
 use cosmic_text::{
-    Attrs, Buffer, Color, Ellipsize, EllipsizeHeightLimit, FontSystem, Metrics, Shaping,
-    SwashCache, Weight, Wrap,
+    Buffer, Color, Ellipsize, EllipsizeHeightLimit, FontSystem, Metrics, Shaping, SwashCache,
+    Weight, Wrap,
 };
 use tiny_skia::{PathBuilder, Pixmap, PixmapPaint, Transform};
 
 use super::*;
 use crate::{
     daemon::{WatchState, WatchStatus},
-    i18n::measure::measure_width,
+    i18n::measure::{measure_width, ui_attrs},
     overlay::{
         OverlayError,
-        render::{ORANGE, draw_buffer, face, fill, rounded, scrim, stroke},
+        render::{ORANGE, PLATE, draw_buffer, face, fill, rounded, scrim, stroke},
     },
     recording::{RecordingErrorCode, RecordingState, RecordingStatus},
 };
@@ -122,7 +122,7 @@ impl Label {
         if matches!(kind, Type::Route) {
             buffer.set_ellipsize(Ellipsize::Middle(EllipsizeHeightLimit::Lines(1)));
         }
-        buffer.set_text(text, &Attrs::new().weight(weight), Shaping::Advanced, None);
+        buffer.set_text(text, &ui_attrs(text, weight), Shaping::Advanced, None);
         buffer.shape_until_scroll(fonts, false);
         let (width, height) = buffer.layout_runs().fold((0_f32, 0_f32), |(w, _), r| {
             (w.max(r.line_w), r.line_top + r.line_height)
@@ -148,8 +148,15 @@ enum Symbol {
     Back,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Look {
+    Row,
+    Selected,
+    Button,
+}
+
 enum Content {
-    Target(PanelTarget, bool),
+    Target(PanelTarget, Look),
     Text(Box<Buffer>, Color),
     Icon(Symbol),
     Divider,
@@ -165,6 +172,7 @@ struct Sheet<'a> {
     fonts: &'a mut FontSystem,
     locale: I18nCatalog,
     s: f32,
+    glass: bool,
     width: f32,
     right: f32,
     y: f32,
@@ -229,23 +237,33 @@ impl Sheet<'_> {
     }
 
     fn header(&mut self, panel: &QuickPanel) {
-        let right = self.width - 16.;
-        let jobs = self.label(&panel.jobs(), Type::Hint, (right - 48.) * 0.5);
-        let x = right - jobs.width;
+        const LEFT: f32 = 46.;
+        let right = self.width - 24.;
+        let jobs = panel
+            .jobs()
+            .map(|text| self.label(&text, Type::Hint, (right - LEFT) * 0.5));
+        let x = right - jobs.as_ref().map_or(0., |jobs| jobs.width);
         let gap = if panel.permission_pending { 24. } else { 12. };
-        let status = self.label(panel.status_label(), Type::Value, x - 38. - gap);
-        let height = status.height.max(jobs.height);
+        let status = self.label(panel.status_label(), Type::Value, x - LEFT - gap);
+        let height = status.height;
         let center = 14. + height / 2.;
-        self.icon(Symbol::Status(panel.state()), 16., center);
-        self.text(status, 38., 14., INK);
+        self.icon(Symbol::Status(panel.state()), 24., center);
+        self.text(status, LEFT, 14., INK);
         if panel.permission_pending {
             self.icon(Symbol::Pending, x - 18., center);
         }
-        let top = center - jobs.height / 2.;
-        self.text(jobs, x, top, SECONDARY);
+        if let Some(jobs) = jobs {
+            let top = center - jobs.height / 2.;
+            self.text(jobs, x, top, SECONDARY);
+        }
+        let (route, watch) = (panel.route(), panel.watch.ui_state());
+        if route.is_none() && watch.is_none() {
+            self.y = 26. + height;
+            return;
+        }
         self.y = 18. + height;
-        let mut room = right - 38.;
-        if let Some(key) = panel.watch.ui_state() {
+        let mut room = right - LEFT;
+        if let Some(key) = watch {
             // Share the existing route baseline, keeping both runs single-line.
             let state = self.locale.text(key);
             let full = format!("{} · {state}", self.locale.text(MsgKey::WatchRow));
@@ -255,12 +273,13 @@ impl Sheet<'_> {
                 watch = self.label(state, Type::Route, max);
             }
             room -= watch.width + 12.;
-            self.text(watch, 38. + room + 12., self.y, SECONDARY);
+            self.text(watch, LEFT + room + 12., self.y, SECONDARY);
         }
-        let route = self.label(panel.route(), Type::Route, room);
-        let bottom = self.y + route.height;
-        self.text(route, 38., self.y, SECONDARY);
-        self.y = bottom + 8.;
+        if let Some(route) = route {
+            let route = self.label(route, Type::Route, room);
+            self.text(route, LEFT, self.y, SECONDARY);
+        }
+        self.y += 26.;
     }
 
     fn immediate(&mut self, panel: &QuickPanel, labels: [Label; 3]) {
@@ -290,20 +309,22 @@ impl Sheet<'_> {
             height = height.max(label.height + 12.);
             self.add(
                 [left, self.y, width, height],
-                Content::Target(PanelTarget::Action(action), false),
+                Content::Target(PanelTarget::Action(action), Look::Button),
             );
             let x = left + (width - label.width - 20.) / 2.;
             self.icon(icon, x, self.y + height / 2.);
             let top = self.y + (height - label.height) / 2.;
-            self.text(label, x + 20., top, if stop { ACTION_INK } else { INK });
+            let ink = if stop && !self.glass { ACTION_INK } else { INK };
+            self.text(label, x + 20., top, ink);
             left += width + 8.;
         }
-        self.y += height;
+        // Filled buttons need air above the divider.
+        self.y += height + 6.;
     }
 
     fn divider(&mut self) {
         // Reuse 12 LU of padding per group for the 36 LU recording row.
-        // Keep every hit at full height and the nominal sheet at 336 × 424.
+        // Keep every hit at full height.
         self.add([24., self.y + 2., self.right - 32., 1.], Content::Divider);
         self.y += 4.;
     }
@@ -354,7 +375,7 @@ impl Sheet<'_> {
         if let Some(target) = target {
             self.add(
                 [16., self.y, self.right - 16., h],
-                Content::Target(target, selected),
+                Content::Target(target, if selected { Look::Selected } else { Look::Row }),
             );
         }
         if selected || disclosure {
@@ -402,7 +423,7 @@ impl Sheet<'_> {
         ] {
             self.add(
                 [x, self.y, label.width + 16., h],
-                Content::Target(PanelTarget::Action(action), false),
+                Content::Target(PanelTarget::Action(action), Look::Row),
             );
             let top = self.y + (h - label.height) / 2.;
             self.text(label, x + 8., top, INK);
@@ -481,11 +502,11 @@ impl Sheet<'_> {
         let (key, style) = if settings.hud_style == HudStyle::TrayOnly {
             (MsgKey::PanelShowHud, last_visible)
         } else {
-            (MsgKey::PanelTrayOnly, HudStyle::TrayOnly)
+            (MsgKey::PanelHideHud, HudStyle::TrayOnly)
         };
         self.row(
             l.text(key),
-            (style == HudStyle::TrayOnly).then(|| l.text(MsgKey::TuiOff)),
+            None,
             Some(Action(PanelAction::SetHudStyle(style))),
             false,
             None,
@@ -648,6 +669,7 @@ impl Popover {
             fonts,
             locale,
             s,
+            glass: self.glass,
             width: width as f32 / s,
             right: width as f32 / s - 16.,
             y: 0.,
@@ -811,16 +833,21 @@ impl Painter<'_> {
                 continue;
             }
             match content {
-                Content::Target(target, selected) => {
+                Content::Target(target, look) => {
                     let hit = Rect {
                         y: b.y.max(0) + top as i32,
                         height: (bottom - b.y.max(0)) as u32,
                         ..b
                     };
                     self.hits.push((hit, target.clone()));
-                    if let Some(path) = rounded(b, 9. * s) {
-                        if *selected {
-                            fill(pixels, &path, Color::rgb(53, 53, 57));
+                    let radius = if *look == Look::Button {
+                        b.height as f32 / 2.
+                    } else {
+                        9. * s
+                    };
+                    if let Some(path) = rounded(b, radius) {
+                        if *look != Look::Row {
+                            fill(pixels, &path, PLATE);
                         }
                         if self.hovered == Some(target) {
                             fill(pixels, &path, Color::rgba(244, 241, 234, 16));
@@ -857,15 +884,27 @@ impl Symbol {
         };
         let circle = |r| PathBuilder::from_circle(x + 8. * s, y + 8. * s, r * s).unwrap();
         match self {
+            // Amber says paused, so the button that pauses stays neutral.
             Self::Status(SessionState::Paused) | Self::Pause => {
+                let ink = if matches!(self, Self::Pause) {
+                    INK
+                } else {
+                    PAUSE
+                };
                 for x in [5., 11.] {
-                    line(dst, &[(x, 3.), (x, 13.)], PAUSE, 2.8);
+                    line(dst, &[(x, 3.), (x, 13.)], ink, 2.8);
                 }
             }
             Self::Status(SessionState::Listening) => {
                 for (x, h) in [(3., 2.), (8., 5.), (13., 2.)] {
                     line(dst, &[(x, 8. - h), (x, 8. + h)], INK, 2.);
                 }
+            }
+            // The Pill's own running mark.
+            Self::Status(SessionState::Running) if accent == ORANGE => {
+                let halo = Color::rgba(accent.r(), accent.g(), accent.b(), 71);
+                fill(dst, &circle(8.), halo);
+                fill(dst, &circle(4.5), accent);
             }
             Self::Status(SessionState::Running) => {
                 fill(dst, &circle(6.), accent);
@@ -888,7 +927,16 @@ impl Symbol {
                     fill(dst, &path, accent);
                 }
             }
-            Self::Resume => line(dst, &[(4., 2.), (13., 8.), (4., 14.), (4., 2.)], INK, 1.8),
+            Self::Resume => {
+                let mut path = PathBuilder::new();
+                path.move_to(x + 4. * s, y + 2. * s);
+                path.line_to(x + 14. * s, y + 8. * s);
+                path.line_to(x + 4. * s, y + 14. * s);
+                path.close();
+                if let Some(path) = path.finish() {
+                    fill(dst, &path, INK);
+                }
+            }
             Self::Forward => line(dst, &[(6., 4.), (10., 8.), (6., 12.)], SECONDARY, 1.6),
             Self::Back => line(dst, &[(10., 4.), (6., 8.), (10., 12.)], SECONDARY, 1.6),
             Self::Check => line(dst, &[(2., 8.), (6., 12.), (14., 4.)], INK, 2.),

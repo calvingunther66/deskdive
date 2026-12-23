@@ -468,6 +468,21 @@ impl PauseCause {
     }
 }
 
+/// How a confirmation card ended. The submitter was answered when it opened.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewResult {
+    Applied,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LastReview {
+    pub id: u64,
+    pub result: ReviewResult,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ControlStatus {
     pub state: SessionState,
@@ -483,6 +498,8 @@ pub struct ControlStatus {
     pub grant_owner: Option<GrantOwner>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pause_cause: Option<PauseCause>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_review: Option<LastReview>,
 }
 
 #[derive(Clone, Debug)]

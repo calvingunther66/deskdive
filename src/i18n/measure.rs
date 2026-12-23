@@ -1,8 +1,21 @@
 use std::collections::HashMap;
 
-use cosmic_text::{Attrs, Buffer, FontSystem, Metrics, Shaping, Wrap};
+use cosmic_text::{Attrs, Buffer, FontSystem, Metrics, Shaping, Weight, Wrap};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
+
+/// San Francisco loads at its 28 pt optical size, which sets 12 to 16 pt text
+/// about a tenth too tight. The shaper can vary only the weight, so open the
+/// tracking instead. Han, kana and Hangul come from other fonts.
+pub(crate) fn ui_attrs(text: &str, weight: Weight) -> Attrs<'static> {
+    let attrs = Attrs::new().weight(weight);
+    let cjk = |c| matches!(c, '\u{1100}'..='\u{11ff}' | '\u{2e80}'..='\u{ffef}');
+    if cfg!(target_os = "macos") && !text.contains(cjk) {
+        attrs.letter_spacing(0.03)
+    } else {
+        attrs
+    }
+}
 
 fn shape(fonts: &mut FontSystem, text: &str, size: f32, width: Option<f32>) -> Buffer {
     let mut buffer = Buffer::new(fonts, Metrics::new(size, size * 1.3));
@@ -12,7 +25,12 @@ fn shape(fonts: &mut FontSystem, text: &str, size: f32, width: Option<f32>) -> B
         Wrap::None
     });
     buffer.set_size(width, None);
-    buffer.set_text(text, &Attrs::new(), Shaping::Advanced, None);
+    buffer.set_text(
+        text,
+        &ui_attrs(text, Weight::NORMAL),
+        Shaping::Advanced,
+        None,
+    );
     buffer.shape_until_scroll(fonts, false);
     buffer
 }

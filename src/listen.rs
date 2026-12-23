@@ -3,10 +3,13 @@
 
 use std::{
     io::{self, Write},
+    path::PathBuf,
+    process::{ChildStdin, Command, Stdio},
     time::Duration,
 };
 
 use futures::StreamExt;
+use serde::Serialize;
 use tokio::time::Instant;
 
 use crate::{
@@ -27,6 +30,9 @@ const LONG_UTTERANCE: usize = 600;
 const ACCESS_POLL: Duration = Duration::from_secs(1);
 const QUIET_HINT: Duration = Duration::from_secs(15);
 const RECONNECTS: u32 = 5;
+/// After sleep or an audio restart a stream can stay open and deliver nothing.
+const STALLED: Duration = Duration::from_secs(5);
+const LEVEL_EVERY: Duration = Duration::from_millis(60);
 
 pub struct ListenOptions {
     pub language: String,
@@ -35,6 +41,10 @@ pub struct ListenOptions {
     /// How long the conversation stays open without the wake phrase.
     pub window: Duration,
     pub json: bool,
+    /// Print everything as it is heard, for DeskDive.app.
+    pub feed: bool,
+    /// Show what the agent is being told, if DeskDive.app is installed.
+    pub panel: bool,
     /// The input `audio` was opened with, for messages. `None` is the system input.
     pub microphone: Option<String>,
 }
@@ -53,6 +63,102 @@ pub enum ListenError {
     Denied,
     #[error(transparent)]
     Output(#[from] io::Error),
+}
+
+/// One line of the feed. Keep in sync with macos/DeskDive/Feed.swift.
+#[derive(Debug, PartialEq, Serialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+enum Feed<'a> {
+    Downloading,
+    Ready {
+        text: &'a str,
+    },
+    /// Loudness from 0 to 1.
+    Level {
+        value: f32,
+    },
+    Awake,
+    Asleep,
+    /// All of the current utterance so far.
+    Partial {
+        text: &'a str,
+    },
+    Utterance {
+        text: &'a str,
+    },
+    Stopped,
+    Error {
+        code: &'a str,
+        text: &'a str,
+    },
+}
+
+/// Where the feed goes. A viewer that has gone away never stops the listening.
+enum Viewer {
+    None,
+    Stdout,
+    Panel(ChildStdin),
+}
+
+impl Viewer {
+    fn open(options: &ListenOptions) -> Self {
+        if options.feed {
+            return Self::Stdout;
+        }
+        if !options.panel {
+            return Self::None;
+        }
+        let panel = app_executable().and_then(|app| {
+            Command::new(app)
+                .arg("--feed")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .ok()
+        });
+        // The panel closes with this pipe, however this process ends.
+        panel
+            .and_then(|mut child| child.stdin.take())
+            .map_or(Self::None, Self::Panel)
+    }
+
+    fn show(&mut self, event: Feed<'_>) {
+        let Ok(mut line) = serde_json::to_vec(&event) else {
+            return;
+        };
+        line.push(b'\n');
+        let shown = match self {
+            Self::None => return,
+            Self::Stdout => {
+                let mut out = io::stdout().lock();
+                out.write_all(&line).and_then(|()| out.flush())
+            }
+            Self::Panel(pipe) => pipe.write_all(&line),
+        };
+        if shown.is_err() {
+            *self = Self::None;
+        }
+    }
+}
+
+fn app_executable() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    [home, Some("/".into())]
+        .into_iter()
+        .flatten()
+        .map(|root| root.join("Applications/DeskDive.app/Contents/MacOS/DeskDive"))
+        .find(|path| path.is_file())
+}
+
+/// Quiet rooms sit near -55 dB and close speech near -10 dB.
+fn loudness(pcm: &[i16]) -> f32 {
+    if pcm.is_empty() {
+        return 0.;
+    }
+    let power = pcm.iter().map(|&s| f64::from(s).powi(2)).sum::<f64>() / pcm.len() as f64;
+    let decibels = 10. * (power / f64::from(i16::MAX).powi(2)).max(1e-12).log10();
+    ((decibels + 55.) / 45.).clamp(0., 1.) as f32
 }
 
 fn words(text: &str) -> impl Iterator<Item = (String, usize)> {
@@ -105,14 +211,21 @@ struct Gate {
 }
 
 impl Gate {
-    fn admit(&mut self, text: &str, started: Instant, now: Instant) -> Heard {
-        let said = match self.wake.as_deref().map(|wake| after_wake(text, wake)) {
-            None => text,
-            Some(Some(rest)) => rest,
-            Some(None) if self.open_until.is_some_and(|until| started <= until) => text,
-            Some(None) => return Heard::Ignored,
+    /// The part of `text` that is meant for the agent, if any is.
+    fn addressed<'a>(&self, text: &'a str, started: Instant) -> Option<&'a str> {
+        match self.wake.as_deref().map(|wake| after_wake(text, wake)) {
+            None => Some(text),
+            Some(Some(rest)) => Some(rest),
+            Some(None) if self.open_until.is_some_and(|until| started <= until) => Some(text),
+            Some(None) => None,
         }
-        .trim();
+        .map(str::trim)
+    }
+
+    fn admit(&mut self, text: &str, started: Instant, now: Instant) -> Heard {
+        let Some(said) = self.addressed(text, started) else {
+            return Heard::Ignored;
+        };
         self.open_until = Some(now + self.window);
         if said.is_empty() {
             return Heard::Woken;
@@ -156,6 +269,12 @@ impl Utterance {
         }
     }
 
+    /// Everything heard so far and when it began.
+    fn so_far(&self) -> Option<(String, Instant)> {
+        let text = format!("{} {}", self.settled.trim(), self.partial.trim());
+        Some((text.trim().to_owned(), self.started?))
+    }
+
     fn touch(&mut self, now: Instant) {
         self.started.get_or_insert(now);
         self.changed = Some(now);
@@ -193,14 +312,33 @@ impl Utterance {
         if !over {
             return None;
         }
-        let done = std::mem::take(self);
-        let text = format!("{} {}", done.settled.trim(), done.partial.trim());
-        Some((text.trim().to_owned(), done.started?))
+        std::mem::take(self).so_far()
     }
 }
 
 /// Runs until "stop listening", an error, or the end of the process.
 pub async fn run(audio: &dyn AudioBackend, options: ListenOptions) -> Result<(), ListenError> {
+    let mut viewer = Viewer::open(&options);
+    let result = listen(audio, options, &mut viewer).await;
+    match &result {
+        Ok(()) => viewer.show(Feed::Stopped),
+        Err(error) => viewer.show(Feed::Error {
+            code: match error {
+                ListenError::Denied => "microphone_denied",
+                ListenError::Unsupported => "unsupported",
+                _ => "failed",
+            },
+            text: &error.to_string(),
+        }),
+    }
+    result
+}
+
+async fn listen(
+    audio: &dyn AudioBackend,
+    options: ListenOptions,
+    viewer: &mut Viewer,
+) -> Result<(), ListenError> {
     let mut hints = vec!["DeskDive"];
     hints.extend(options.wake.as_deref());
     let (speech, mut events) =
@@ -216,6 +354,10 @@ pub async fn run(audio: &dyn AudioBackend, options: ListenOptions) -> Result<(),
     let mut poll_access = tokio::time::interval(ACCESS_POLL);
     let mut quiet_hint = Some(Instant::now() + QUIET_HINT);
     let mut failures = 0;
+    let mut last_frame = Instant::now();
+    let mut last_level = Instant::now();
+    let mut awake = options.wake.is_none();
+    let mut shown = String::new();
 
     loop {
         let deadline = utterance.deadline();
@@ -233,9 +375,14 @@ pub async fn run(audio: &dyn AudioBackend, options: ListenOptions) -> Result<(),
                             None => "Everything said is printed.".into(),
                         };
                         eprintln!("Listening to {device}. {start} Say \"stop listening\" to end.");
+                        viewer.show(Feed::Ready { text: &device });
+                        if !awake {
+                            viewer.show(Feed::Asleep);
+                        }
                     }
                     Some(AppleSpeechEvent::Downloading) => {
                         eprintln!("macOS is downloading the {} speech model.", options.language);
+                        viewer.show(Feed::Downloading);
                     }
                     Some(AppleSpeechEvent::Failed(reason)) => return Err(ListenError::Speech(reason)),
                     None => return Err(ListenError::Speech("recognizer closed".into())),
@@ -244,6 +391,11 @@ pub async fn run(audio: &dyn AudioBackend, options: ListenOptions) -> Result<(),
             frame = microphone.next() => match frame {
                 Some(Ok(pcm)) => {
                     failures = 0;
+                    last_frame = Instant::now();
+                    if awake && last_frame >= last_level + LEVEL_EVERY {
+                        last_level = last_frame;
+                        viewer.show(Feed::Level { value: loudness(&pcm) });
+                    }
                     if pcm.iter().any(|&sample| sample != 0) {
                         quiet_hint = None;
                     }
@@ -260,8 +412,14 @@ pub async fn run(audio: &dyn AudioBackend, options: ListenOptions) -> Result<(),
                     }
                     tokio::time::sleep(Duration::from_secs(1)).await;
                     microphone = audio.capture_16k();
+                    last_frame = Instant::now();
                 }
             },
+            () = tokio::time::sleep_until(last_frame + STALLED), if access == MicrophoneAccess::Granted => {
+                microphone = audio.capture_16k();
+                last_frame = Instant::now();
+            }
+            () = async { tokio::time::sleep_until(gate.open_until.unwrap()).await }, if awake && gate.open_until.is_some() && deadline.is_none() => {}
             _ = poll_access.tick(), if access != MicrophoneAccess::Granted => {
                 access = microphone_access();
                 match access {
@@ -279,17 +437,39 @@ pub async fn run(audio: &dyn AudioBackend, options: ListenOptions) -> Result<(),
         }
 
         let now = Instant::now();
+        // Words appear while they are spoken, but only those meant for the agent.
+        let live = utterance.so_far().and_then(|(text, started)| {
+            let text = gate.addressed(&text, started)?;
+            Some(text.to_owned())
+        });
+        let open = options.wake.is_none()
+            || live.is_some()
+            || gate.open_until.is_some_and(|until| now < until);
+        if open != awake {
+            awake = open;
+            viewer.show(if open { Feed::Awake } else { Feed::Asleep });
+        }
+        if let Some(text) = live
+            && !text.is_empty()
+            && text != shown
+        {
+            viewer.show(Feed::Partial { text: &text });
+            shown = text;
+        }
         if utterance.needs_flush(now) {
             speech.flush();
         }
         if let Some((text, started)) = utterance.take(now)
             && !text.is_empty()
         {
+            shown.clear();
             match gate.admit(&text, started, now) {
                 Heard::Ignored => {}
                 Heard::Woken => eprintln!("Go ahead."),
                 Heard::StopListening => return Ok(()),
+                Heard::Say(text) if options.feed => viewer.show(Feed::Utterance { text: &text }),
                 Heard::Say(text) => {
+                    viewer.show(Feed::Utterance { text: &text });
                     let mut out = io::stdout().lock();
                     if options.json {
                         writeln!(
@@ -357,6 +537,49 @@ mod tests {
 
         gate.wake = None;
         assert_eq!(gate.admit("Anything.", at(900), at(901)), say("Anything."));
+    }
+
+    #[test]
+    fn only_words_meant_for_the_agent_are_shown_while_they_are_spoken() {
+        let start = Instant::now();
+        let mut gate = Gate {
+            wake: Some("hey claude".into()),
+            window: Duration::from_secs(15),
+            open_until: None,
+        };
+        assert_eq!(gate.addressed("Private talk", start), None);
+        assert_eq!(gate.addressed("Hey Claude", start), Some(""));
+        assert_eq!(gate.addressed("Hey Claude open", start), Some("open"));
+        gate.open_until = Some(start);
+        assert_eq!(gate.addressed("And then", start), Some("And then"));
+        let later = start + Duration::from_secs(1);
+        assert_eq!(gate.addressed("Private talk", later), None);
+    }
+
+    #[test]
+    fn feed_lines_match_the_app() {
+        let line = |event: Feed| serde_json::to_string(&event).unwrap();
+        assert_eq!(line(Feed::Awake), r#"{"event":"awake"}"#);
+        assert_eq!(
+            line(Feed::Partial { text: "Open the" }),
+            r#"{"event":"partial","text":"Open the"}"#
+        );
+        assert_eq!(
+            line(Feed::Error {
+                code: "microphone_denied",
+                text: "No"
+            }),
+            r#"{"event":"error","code":"microphone_denied","text":"No"}"#
+        );
+    }
+
+    #[test]
+    fn loudness_spans_silence_to_speech() {
+        assert_eq!(loudness(&[]), 0.);
+        assert_eq!(loudness(&[0; 320]), 0.);
+        assert_eq!(loudness(&[i16::MAX; 320]), 1.);
+        let speech = loudness(&[1500; 320]);
+        assert!((0.4..0.8).contains(&speech), "{speech}");
     }
 
     #[test]

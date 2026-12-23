@@ -108,11 +108,16 @@ pub(super) struct Panels {
     signal: Arc<Signal>,
     layout: Option<(Rect, Vec<crate::desktop::MonitorInfo>)>,
     displays: std::cell::RefCell<Vec<appkit::Display>>,
+    /// What the last pill and panel bitmaps were cut for.
+    sent: [Option<BitmapKey>; 2],
     canvas_reset: bool,
     draft: String,
     marked: Option<ImeEdit>,
     caret: usize,
 }
+
+#[cfg(target_os = "macos")]
+type BitmapKey = (Rect, u32, f64, Rect, bool);
 
 #[cfg(target_os = "macos")]
 struct Frame {
@@ -124,12 +129,13 @@ struct Frame {
     workspace: Rect,
     rebuild: bool,
     patches: Vec<(Rect, Pixmap)>,
-    pill: Pixmap,
+    /// Nothing is drawn on the canvas, so it needs no bitmaps.
+    blank: bool,
+    /// Bitmaps come along only when their pixels or geometry changed.
+    pill: Option<Pixmap>,
     pill_bounds: Rect,
-    pill_dirty: bool,
     candidate: Option<Rect>,
-    panel: Option<(Pixmap, Rect)>,
-    panel_dirty: bool,
+    panel: Option<(Option<Pixmap>, Rect)>,
 }
 
 #[cfg(target_os = "macos")]
@@ -155,6 +161,7 @@ impl Panels {
             signal,
             layout: None,
             displays: Default::default(),
+            sent: [None; 2],
             canvas_reset: false,
             draft: String::new(),
             marked: None,
@@ -244,6 +251,15 @@ impl Surfaces for Panels {
     fn supports_partial_canvas_updates(&self) -> bool {
         true
     }
+    fn sparse_canvas(&self) -> bool {
+        true
+    }
+    fn fade_visible(&mut self, visible: bool) -> ResultOf<()> {
+        self.call(move |w| {
+            w.show(visible, true);
+            Ok(())
+        })
+    }
     fn displays(&self) -> ResultOf<Vec<crate::desktop::MonitorInfo>> {
         if self.displays.borrow().is_empty() {
             self.workspace()?;
@@ -274,7 +290,8 @@ impl Surfaces for Panels {
         let screens: Vec<_> = displays.iter().map(|d| d.screen).collect();
         let layout = (u.workspace, screens.iter().map(Screen::info).collect());
         let rebuild = self.layout.as_ref() != Some(&layout);
-        if rebuild && u.canvas.is_none() {
+        let blank = u.canvas.is_none() && u.damage.is_none();
+        if rebuild && u.canvas.is_none() && !blank {
             self.canvas_reset = true;
         }
         let mut patches = Vec::new();
@@ -300,7 +317,19 @@ impl Surfaces for Panels {
                 patches.push((full, canvas.clone()));
             }
         }
-        let uploaded = !patches.is_empty();
+        let uploaded = blank || !patches.is_empty();
+        let key = |bounds| {
+            let frosted = u.face == FaceKind::Pill;
+            (bounds, dock.screen.id, dock.scale, dock.usable, frosted)
+        };
+        let sent = [Some(key(u.pill_bounds)), u.panel.map(|(_, b)| key(b))];
+        // A failed draw may have used neither bitmap.
+        let last = std::mem::take(&mut self.sent);
+        let pill = (u.pill_dirty || last[0] != sent[0]).then(|| u.pill.clone());
+        let panel = u.panel.map(|(pixels, bounds)| {
+            let stale = u.panel_dirty || last[1] != sent[1];
+            (stale.then(|| pixels.clone()), bounds)
+        });
         let frame = Frame {
             screens,
             dock,
@@ -310,14 +339,14 @@ impl Surfaces for Panels {
             workspace: u.workspace,
             rebuild,
             patches,
-            pill: u.pill.clone(),
+            blank,
+            pill,
             pill_bounds: u.pill_bounds,
-            pill_dirty: u.pill_dirty,
             candidate: render::CANDIDATE.take(),
-            panel: u.panel.map(|(p, b)| (p.clone(), b)),
-            panel_dirty: u.panel_dirty,
+            panel,
         };
         self.call(move |w| w.draw(frame))?;
+        self.sent = sent;
         if uploaded {
             self.layout = Some(layout);
             self.canvas_reset = false;
@@ -381,7 +410,8 @@ impl Surfaces for Panels {
             if visible && cleared {
                 windows.discard_suspended_input();
             }
-            windows.set_visible(visible)
+            windows.show(visible, false);
+            Ok(())
         })
     }
 

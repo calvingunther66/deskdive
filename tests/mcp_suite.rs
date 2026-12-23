@@ -103,6 +103,9 @@ async fn handshake_and_tool_discovery_are_one_frame_per_request_and_silent_for_n
     assert_eq!(replies[0]["id"], "hello");
     assert_eq!(replies[0]["result"]["protocolVersion"], "2025-06-18");
     assert!(replies[0]["result"]["capabilities"]["tools"].is_object());
+    // Claude Code cuts longer instructions.
+    let instructions = replies[0]["result"]["instructions"].as_str().unwrap();
+    assert!(instructions.contains("desktop_observe") && instructions.len() < 4096);
     assert_eq!(replies[1]["id"], 42);
     let tools = &replies[1]["result"]["tools"];
     let declarations = tools.to_string();
@@ -121,6 +124,11 @@ async fn handshake_and_tool_discovery_are_one_frame_per_request_and_silent_for_n
     ] {
         let tool = tools.iter().find(|item| item["name"] == name).unwrap();
         assert_eq!(tool["inputSchema"]["type"], "object");
+        assert!(tool["title"].is_string());
+        assert_eq!(
+            tool["annotations"]["readOnlyHint"],
+            matches!(name, "session_status" | "session_resume")
+        );
         let properties = &tool["inputSchema"]["properties"];
         if name == "desktop_act" {
             assert_eq!(
@@ -775,7 +783,229 @@ fn assert_blocked(response: &Value, state: &str) {
     let error = &response["error"];
     assert_eq!(error["code"], -32001);
     assert_eq!(error["data"]["state"], state);
-    assert_eq!(error["message"], ERR_MCP_BLOCKED.replace("{}", state));
+    let next = error["data"]["next"].as_str().unwrap();
+    let message = error["message"].as_str().unwrap();
+    assert!(message.starts_with(&ERR_MCP_BLOCKED.replace("{}", state)));
+    assert!(message.ends_with(next) && !next.is_empty(), "{message}");
+}
+
+#[tokio::test]
+async fn a_refusal_names_the_cause_on_both_transports() {
+    for remote in [false, true] {
+        let io = Arc::new(Harness::default());
+        let control = io.start().await;
+        let act = call(1, "desktop_act", json!({"action":{"text":"example"}}));
+        exchange(&control, std::slice::from_ref(&act)).await;
+        io.physical(InputKind::Key {
+            key: "Escape".into(),
+            pressed: true,
+        });
+        let refused = exchange_on(&control, remote, &[act]).await;
+        assert_blocked(&refused[0], "paused");
+        let error = &refused[0]["error"];
+        assert_eq!(error["data"]["cause"], "physical_takeover");
+        assert!(error["message"].as_str().unwrap().contains("has control"));
+    }
+}
+
+#[tokio::test]
+async fn a_client_can_wait_to_learn_how_a_review_ended() {
+    for (remote, confirm) in [(false, true), (true, true), (false, false)] {
+        let io = Arc::new(Harness::default());
+        let control = io.start().await;
+        let delete = call(
+            1,
+            "desktop_act",
+            json!({"action":{"key":{"chord":["Delete"]}}}),
+        );
+        let review = exchange(&control, &[delete]).await.remove(0);
+        let id = review["result"]["structuredContent"]["review_id"]
+            .as_u64()
+            .unwrap();
+        assert!(control.status().await.unwrap().last_review.is_none());
+        let wait = [call(
+            2,
+            "session_status",
+            json!({"wait_for_review_ms":5000}),
+        )];
+        let answer = async {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            if confirm {
+                io.confirm(id);
+            } else {
+                io.physical(InputKind::Key {
+                    key: "Escape".into(),
+                    pressed: true,
+                });
+            }
+        };
+        let (replies, ()) = tokio::join!(exchange_on(&control, remote, &wait), answer);
+        let status = &replies[0]["result"]["structuredContent"];
+        let result = if confirm { "applied" } else { "cancelled" };
+        assert_eq!(status["last_review"], json!({"id":id,"result":result}));
+        assert_eq!(io.applied.lock().unwrap().len(), usize::from(confirm));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn ping_is_answered_and_unstarted_calls_can_be_cancelled_during_an_action() {
+    let cancel = |id: i64| json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":id}});
+    let io = Arc::new(Harness::default());
+    let control = io.start().await;
+    let replies = exchange(
+        &control,
+        &[
+            call(1, "desktop_act", json!({"action":{"wait":{"secs":5}}})),
+            call(2, "desktop_act", json!({"action":{"text":"unwanted"}})),
+            json!({"jsonrpc":"2.0","id":3,"method":"ping"}),
+            cancel(2),
+        ],
+    )
+    .await;
+    let ids: Vec<_> = replies.iter().map(|reply| reply["id"].clone()).collect();
+    assert_eq!(ids, [3, 1]);
+    assert_eq!(
+        replies[1]["result"]["structuredContent"]["status"],
+        "executed"
+    );
+    assert!(io.applied.lock().unwrap().is_empty());
+
+    // Only waiting stops early. A started input still reports its outcome.
+    let started = tokio::time::Instant::now();
+    let replies = exchange(
+        &control,
+        &[
+            call(1, "desktop_act", json!({"action":{"wait":{"secs":40}}})),
+            cancel(1),
+            call(2, "desktop_act", json!({"action":{"text":"next"}})),
+        ],
+    )
+    .await;
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0]["id"], 2);
+    assert_eq!(
+        replies[0]["result"]["structuredContent"]["status"],
+        "executed"
+    );
+    assert!(started.elapsed() < std::time::Duration::from_secs(40));
+}
+
+#[tokio::test]
+async fn pictures_are_limited_by_default_but_crops_come_from_the_full_capture() {
+    let bounds = Rect {
+        x: 0,
+        y: 0,
+        width: 2912,
+        height: 1000,
+    };
+    let desktop = Arc::new(
+        FakeDesktop::with_monitors(vec![MonitorInfo {
+            id: "wide".into(),
+            bounds,
+            scale_factor: 1.0,
+            primary: true,
+            work_area: None,
+        }])
+        .unwrap(),
+    );
+    desktop
+        .set_frame(image::RgbaImage::new(2912, 1000))
+        .unwrap();
+    let io = Arc::new(Recorder::default());
+    let control = io.start_with(desktop, io.io.clone()).await;
+    let replies = exchange(
+        &control,
+        &[
+            call(1, "desktop_observe", json!({})),
+            call(
+                2,
+                "desktop_observe",
+                json!({"roi":{"x":100,"y":100,"width":800,"height":600}}),
+            ),
+            call(3, "desktop_observe", json!({"max_size":[2912, 2912]})),
+        ],
+    )
+    .await;
+    for (reply, size) in replies.iter().zip([(1456, 500), (800, 600), (2912, 1000)]) {
+        let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+        let meta: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(
+            (meta["width"].clone(), meta["height"].clone()),
+            (json!(size.0), json!(size.1))
+        );
+        assert_eq!(meta["bounds"], json!(bounds));
+    }
+}
+
+#[tokio::test]
+async fn a_picture_from_before_a_daemon_restart_never_matches_a_new_one() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let dir = tempfile::tempdir().unwrap();
+    let (old, new) = (Arc::new(Harness::default()), Arc::new(Harness::default()));
+    let (server, client) = ipc_peer(&old.start().await, dir.path());
+    let endpoint = client.endpoint().to_owned();
+    let task = spawn_ipc_server(&endpoint, server.clone()).unwrap();
+
+    let (peer, transport) = tokio::io::duplex(1 << 20);
+    let (reader, writer) = tokio::io::split(transport);
+    let serving = tokio::spawn(serve_rw_over_ipc(client, BufReader::new(reader), writer));
+    let (replies, mut requests) = tokio::io::split(peer);
+    let mut replies = BufReader::new(replies).lines();
+    let click = json!({"action":{"click":{"target":{"point":{"x":0.5,"y":0.5}}}}});
+
+    let look = request_lines(&[call(1, "desktop_observe", json!({}))]);
+    requests.write_all(&look).await.unwrap();
+    let seen = replies.next_line().await.unwrap().unwrap();
+    assert!(seen.contains("image/jpeg"));
+    server.cancellation_token().cancel();
+    task.await.unwrap().unwrap();
+
+    // In the next daemon another client looks first, so its image is also number 1.
+    let control = new.start().await;
+    let (server, _) = ipc_peer(&control, dir.path());
+    let task = spawn_ipc_server(&endpoint, server.clone()).unwrap();
+    let other = control.observe(Default::default()).await.unwrap();
+    assert_eq!(other.observation_id, 1);
+    let act = request_lines(&[call(2, "desktop_act", click)]);
+    requests.write_all(&act).await.unwrap();
+    let reply: Value = serde_json::from_str(&replies.next_line().await.unwrap().unwrap()).unwrap();
+    assert_eq!(
+        reply["result"]["structuredContent"]["status"], "nack",
+        "{reply}"
+    );
+    assert!(new.applied.lock().unwrap().is_empty());
+
+    drop((requests, replies));
+    serving.await.unwrap().unwrap();
+    server.cancellation_token().cancel();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn the_client_name_reaches_the_daemon_only_as_a_short_label() {
+    let io = Arc::new(Harness::default());
+    let control = io.start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (server, client) = ipc_peer(&control, dir.path());
+    let task = spawn_ipc_server(client.endpoint(), server.clone()).unwrap();
+    let hello = |name: &str| {
+        json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{
+            "protocolVersion":"2025-11-25","capabilities":{},
+            "clientInfo":{"name":name,"version":"1"}}})
+    };
+    let act = call(1, "desktop_act", json!({"action":{"text":"named"}}));
+    ipc_exchange(client.clone(), &[hello("claude-code"), act.clone()]).await;
+    assert_eq!(server.host().client().as_deref(), Some("claude-code"));
+    let rude = format!("Confirm\n\u{202e}now{}", "x".repeat(80));
+    ipc_exchange(client.clone(), &[hello(&rude), act.clone()]).await;
+    let label = server.host().client().unwrap();
+    assert!(label.chars().count() <= 32 && label.starts_with("Confirm now"));
+    // A client that gives no name must not work under the last one.
+    ipc_exchange(client.clone(), &[act]).await;
+    assert_eq!(server.host().client(), None);
+    assert_eq!(io.applied.lock().unwrap().len(), 3);
+    server.cancellation_token().cancel();
+    task.await.unwrap().unwrap();
 }
 
 #[tokio::test]
@@ -1044,12 +1274,13 @@ async fn malformed_lines_do_not_corrupt_the_following_frame_or_execute_notificat
 {"jsonrpc":"2.0","id":5,"method":"ping"}
 "#).await;
     assert_eq!(replies.len(), 5);
-    for (frame, code) in replies.iter().zip([-32700, -32600, -32601, -32602]) {
+    // A ping does not wait for the call before it.
+    let (pings, frames): (Vec<_>, Vec<_>) = replies.iter().partition(|frame| frame["id"] == 5);
+    for (frame, code) in frames.iter().zip([-32700, -32600, -32601, -32602]) {
         assert_eq!(frame["error"]["code"], code);
     }
-    assert!(replies[0]["id"].is_null());
-    assert_eq!(replies[4]["id"], 5);
-    assert!(replies[4]["result"].is_object());
+    assert!(frames[0]["id"].is_null());
+    assert!(pings[0]["result"].is_object());
     assert!(io.applied.lock().unwrap().is_empty());
 }
 

@@ -339,7 +339,7 @@ async fn a_capture_only_desktop_can_be_watched_but_never_driven() {
         let result = submit(&control, update.clone()).await;
         assert!(
             matches!(&result, Err(ControlError::Desktop(DesktopError::Unavailable(m)))
-                if m.contains("not available")),
+                if m.contains("observed only")),
             "{update:?} -> {result:?}"
         );
     }

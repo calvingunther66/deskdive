@@ -1,3 +1,5 @@
+use std::{path::Path, time::UNIX_EPOCH};
+
 use serde::{Deserialize, Serialize};
 
 use super::{GrantOwner, JobRef, UplinkCapabilities};
@@ -119,6 +121,52 @@ pub struct UplinkProgressPage {
     pub finished: bool,
 }
 
+#[cfg(target_os = "macos")]
+pub const SCREEN_RECORDING_SETTINGS: &str =
+    "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_ScreenCapture";
+#[cfg(target_os = "macos")]
+pub const ACCESSIBILITY_SETTINGS: &str =
+    "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_Accessibility";
+
+/// macOS permissions as this process sees them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SystemAccess {
+    pub screen_recording: bool,
+    pub accessibility: bool,
+}
+
+impl SystemAccess {
+    /// None where the system has no such permissions.
+    pub fn current() -> Option<Self> {
+        #[cfg(target_os = "macos")]
+        return Some(Self {
+            screen_recording: core_graphics::access::ScreenCaptureAccess.preflight(),
+            accessibility: crate::desktop::macos::accessibility_allowed(),
+        });
+        #[cfg(not(target_os = "macos"))]
+        None
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcessInfo {
+    pub build: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<SystemAccess>,
+}
+
+/// Names the file at `path`, so that replacing it gives another answer.
+pub fn executable_build(path: &Path) -> Option<String> {
+    let file = std::fs::metadata(path).ok()?;
+    let modified = file.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
+    Some(format!(
+        "{}+{:x}.{:x}",
+        env!("CARGO_PKG_VERSION"),
+        modified.as_secs(),
+        file.len()
+    ))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DaemonStatus {
     pub session: ControlStatus,
@@ -141,4 +189,9 @@ pub struct DaemonStatus {
     pub watch: crate::daemon::WatchStatus,
     #[serde(default)]
     pub voice_device: crate::audio::VoiceDeviceState,
+    /// This daemon accepts `IpcRequest::As`.
+    #[serde(default)]
+    pub names_clients: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process: Option<ProcessInfo>,
 }

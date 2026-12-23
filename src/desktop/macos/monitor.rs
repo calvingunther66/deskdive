@@ -157,6 +157,8 @@ pub(super) fn events(
                     if matches!(kind, TapDisabledByTimeout | TapDisabledByUserInput) {
                         stopped.set(Some("CGEventTap disabled"));
                     } else if let Some(event) = classify(event, kind, &screens.read().unwrap())
+                        // Our own events interrupt nothing and could fill the queue.
+                        && event.source != InputSource::Synthetic
                         && tx.try_send(Ok(event)).is_err()
                     {
                         stopped.set(Some("CGEventTap queue overflow"));

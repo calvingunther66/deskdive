@@ -1,13 +1,21 @@
 ---
 name: deskdive
-description: Install DeskDive v0.4.2 from checksum-verified release archives, run readiness checks with doctor --json, connect MCP tools into Claude Code, Codex, OpenCode, Cursor, or Antigravity after user confirmation, and configure model providers without modifying existing host settings.
+description: Set up DeskDive from an existing build or a checksum-verified v0.4.2 release, run readiness checks with doctor --json, connect MCP tools into the Claude app, Claude Code, Codex, OpenCode, Cursor, or Antigravity after user confirmation, use the desktop tools well, and configure model providers without modifying existing host settings.
 ---
 
 # DeskDive Setup and Integration
 
 Install the single-binary `deskdive` runtime (`~10-14 MB`, Linux/macOS/Windows), verify host readiness with `deskdive doctor --json`, and attach DeskDive's desktop tools non-destructively to a coding agent host.
 
-## 1. Install the binary
+## 1. Find or install the binary
+
+Look for an existing build first:
+
+```sh
+command -v deskdive && deskdive --version
+```
+
+If there is one, use it and go to step 2. It may be a fork or the user's own build with features that the release lacks, so never replace it with a download. To update a build that came from a checkout, ask the user, then run `cargo build --release --locked` in that checkout. Only when there is no `deskdive`, and no checkout the user wants to build, install the release below.
 
 Ask the user for confirmation before downloading or installing binaries. When an agent assists with installation, never pipe unverified remote scripts directly into a shell or PowerShell.
 
@@ -70,24 +78,29 @@ If any check fails, review the single-line `fix` guidance in that entry with the
 
 ## 3. Connect DeskDive to a coding agent (non-destructive)
 
-Always ask the user for confirmation and show the planned configuration entry before running `deskdive connect <host>` or modifying any host configuration file (`.mcp.json`, `.cursor/mcp.json`, `~/.gemini/config/mcp_config.json`, `~/.codex/config.toml`, or OpenCode config).
+Always ask the user for confirmation and show the planned configuration entry before running `deskdive connect <host>` or modifying any host configuration file (`~/.claude.json`, `claude_desktop_config.json`, `.mcp.json`, `.cursor/mcp.json`, `~/.gemini/config/mcp_config.json`, `~/.codex/config.toml`, or OpenCode config).
 
 When the user wants to review the configuration first or apply it manually, print the read-only stdio snippet:
 
 ```sh
-deskdive mcp --print-config
+deskdive mcp --print-config --host claude-code   # any host below
 ```
 
 After user confirmation, run the built-in `connect` command so DeskDive writes only its own entry:
 
 ```sh
-deskdive connect claude-code   # or: codex | opencode | cursor | antigravity
+deskdive connect claude-code   # or: claude-desktop | codex | opencode | cursor | antigravity
 ```
+
+- `claude-desktop` is the Claude app. Its ordinary chats and Cowork tasks then have the desktop tools. Quit and reopen the app afterwards.
+- On macOS the entry runs `deskdive mcp --shared`: every client joins one resident daemon, which it starts if needed, so several agents can stay connected. The daemon keeps running after they exit; `deskdive daemon stop` ends it. Running `connect` again updates an entry written by an older DeskDive.
+- An entry the user has changed is left alone. The file as it was before the last change is kept beside it as `<file>.deskdive.bak`. It can contain the user's keys, so do not print or share it.
 
 Manual config targets:
 - **OpenCode**: add the printed `deskdive` block under `"mcp": { "servers": ... }`
-- **Claude Code (`.mcp.json`) / Cursor (`.cursor/mcp.json`) / Antigravity (`~/.gemini/config/mcp_config.json`)**: `"mcpServers": { "deskdive": { "command": "<printed_binary_path>", "args": ["mcp"] } }`
-- **Codex (`~/.codex/config.toml`)**: `[mcp_servers.deskdive]` with `command = "<printed_binary_path>"` and `args = ["mcp"]`
+- **Claude app (`~/Library/Application Support/Claude/claude_desktop_config.json` on macOS) / Claude Code (`.mcp.json`) / Cursor (`.cursor/mcp.json`) / Antigravity (`~/.gemini/config/mcp_config.json`)**: `"mcpServers": { "deskdive": { "command": "<printed_binary_path>", "args": ["mcp", "--shared"] } }`
+- **Codex (`~/.codex/config.toml`)**: `[mcp_servers.deskdive]` with `command = "<printed_binary_path>"` and `args = ["mcp", "--shared"]`
+- Leave out `--shared` for a server that only one client uses.
 
 To remove the registration later: `deskdive disconnect <host>`.
 
@@ -96,6 +109,14 @@ Rules when editing host configs:
 - Keep existing providers, models, and credentials untouched.
 - Never overwrite global environment variables such as `ANTHROPIC_BASE_URL` or `OPENAI_BASE_URL`.
 - Quote or array-encode the resolved executable path so paths with spaces work cleanly.
+
+### Using the tools
+
+1. `desktop_observe`, then `desktop_act` with one action. Points are fractions from 0 to 1 of the whole monitor, even after a crop.
+2. Use `return_observation: true` on a point click, move or scroll to see the result in the same call. Use `roi` to read small text.
+3. Return, Delete, closing an app and similar actions wait up to 10 seconds for the user to confirm on screen. Tell them first, then call `session_status` with `wait_for_review_ms` to learn the result.
+4. When an action is refused, read `next` in the error. `paused` means that the user has control: tell them and wait.
+5. Do not call `session_stop` when a task is finished. It blocks the next one until the user allows it.
 
 ## 4. Configure models and run DeskDive
 

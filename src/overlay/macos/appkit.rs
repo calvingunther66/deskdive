@@ -75,6 +75,8 @@ unsafe extern "C" {
     fn deskdive_stage_free(stage: Id);
     fn deskdive_glass_new() -> Id;
     fn deskdive_glass_place(glass: Id, frame: CGRect, radius: f64);
+    fn deskdive_window_fade(window: Id, alpha: f64) -> f64;
+    fn deskdive_window_alpha(window: Id, alpha: f64);
 }
 
 fn sync_document(window: Id, editor: &Editor) {
@@ -269,10 +271,18 @@ impl Application {
             let before = windows.as_ref().map_or(0, |w| w.events.len());
             // A window that ignores the mouse is not told when the pointer moves
             // from a rounded corner onto a button, so look again shortly.
-            let until = if windows.as_ref().is_some_and(|w| w.pointer_on_corner()) {
-                msg!(class(c"NSDate"), c"dateWithTimeIntervalSinceNow:", Id, f64 => 0.05)
-            } else {
-                msg!(class(c"NSDate"), c"distantFuture", Id)
+            let corner = windows.as_ref().is_some_and(|w| w.pointer_on_corner());
+            let faded = windows.as_ref().and_then(|w| w.fade_end());
+            let wait = faded
+                .map(|at| at.saturating_duration_since(Instant::now()).as_secs_f64())
+                .into_iter()
+                .chain(corner.then_some(0.05))
+                .reduce(f64::min);
+            let until = match wait {
+                Some(wait) => {
+                    msg!(class(c"NSDate"), c"dateWithTimeIntervalSinceNow:", Id, f64 => wait)
+                }
+                None => msg!(class(c"NSDate"), c"distantFuture", Id),
             };
             let e = msg!(self.0, c"nextEventMatchingMask:untilDate:inMode:dequeue:", Id,
                 u64 => u64::MAX, Id => until, Id => NSDefaultRunLoopMode, ObjcBool => YES);
@@ -281,6 +291,7 @@ impl Application {
             }
             if let Some(w) = windows {
                 w.events.append(&mut w.editor.borrow_mut().events);
+                w.finish_fades(Instant::now());
                 w.sync_hover(crate::desktop::macos::current_pointer());
                 if w.visible && w.editing && msg!(w.pill.window.0, c"isKeyWindow", ObjcBool) == NO {
                     w.blur(false);
@@ -357,7 +368,7 @@ fn command_class() -> Result<Id, OverlayError> {
     }
 }
 
-struct Panel(Id, bool);
+struct Panel(Id);
 
 impl Panel {
     fn new(canvas: bool, command: bool) -> Result<Self, OverlayError> {
@@ -398,33 +409,35 @@ impl Panel {
             msg!(p, c"setHasShadow:", (), ObjcBool => NO);
             msg!(p, c"setHidesOnDeactivate:", (), ObjcBool => NO);
             msg!(p, c"setLevel:", (), isize => 25); // NSStatusWindowLevel
-            msg!(p, c"setCollectionBehavior:", (), usize => 1 | (1 << 8)); // all Spaces, full-screen auxiliary
+            msg!(p, c"setCollectionBehavior:", (), usize => 1 | (1 << 4) | (1 << 6) | (1 << 8)); // all Spaces, stationary, ignores cycle, full-screen auxiliary
             msg!(p, c"setBecomesKeyOnlyIfNeeded:", (), ObjcBool => YES);
             msg!(p, c"setIgnoresMouseEvents:", (), ObjcBool => if canvas { YES } else { NO });
-            Ok(Self(p, command))
+            Ok(Self(p))
         }
     }
 
     fn place(&self, frame: CGRect, content: Id, glass: Option<Id>) {
         unsafe {
             msg!(self.0, c"setFrame:display:", (), CGRect => frame, ObjcBool => NO);
-            if self.1 {
-                // Replacing the input view on a scale or anchor change would
-                // resign first responder and end the current conversion.
-                let view = msg!(self.0, c"contentView", Id);
-                msg!(view, c"setSubviews:", (), Id => layers(glass, content));
-            } else if glass.is_some() {
-                let view = msg!(msg!(class(c"NSView"), c"alloc", Id), c"initWithFrame:", Id,
-                    CGRect => rect(0., 0., frame.size.width, frame.size.height));
-                msg!(view, c"autorelease", Id);
-                msg!(view, c"setSubviews:", (), Id => layers(glass, content));
-                msg!(self.0, c"setContentView:", (), Id => view);
-            } else {
-                msg!(self.0, c"setContentView:", (), Id => content);
-            }
+            // Replacing the content view would blink the glass. In the command
+            // panel it would also resign first responder and end the current
+            // conversion.
+            let view = msg!(self.0, c"contentView", Id);
+            msg!(view, c"setSubviews:", (), Id => layers(glass, content));
             msg!(self.0, c"display", ());
         }
     }
+}
+
+/// A display inside the canvas, given the canvas's left and bottom edges.
+fn local_frame(screen: &Screen, (left, bottom): (f64, f64)) -> CGRect {
+    let r = screen.points;
+    rect(
+        r.origin.x - left,
+        bottom - r.origin.y - r.size.height,
+        r.size.width,
+        r.size.height,
+    )
 }
 
 /// Back to front.
@@ -580,6 +593,8 @@ fn tracking(view: Id) -> Result<(), OverlayError> {
 #[derive(Clone, Copy)]
 struct Placement {
     viewport: Viewport,
+    /// The whole surface, including any part the display edge crops.
+    requested: (u32, u32),
     bounds: CGRect,
     scale: f64,
 }
@@ -587,6 +602,11 @@ struct Surface {
     window: Panel,
     placement: Option<Placement>,
     ordered: bool,
+    /// Fading out until then. The window stays ordered and published, so
+    /// captures leave it out, but it takes no input.
+    leaving: Option<Instant>,
+    /// A fade may still be running.
+    faded: bool,
     bitmap: Option<Bitmap>,
     input: Option<InputShape>,
     ignoring: bool,
@@ -606,7 +626,8 @@ impl Surface {
                 ((pt.y - p.bounds.origin.y) * p.scale).floor() as i32 + p.viewport.crop_offset.1,
             ))
         });
-        let ignore = viewport::should_ignore_mouse(self.input.map(|s| s.rect), local, dragging)
+        let ignore = self.leaving.is_some()
+            || viewport::should_ignore_mouse(self.input.map(|s| s.rect), local, dragging)
             || !dragging
                 && local.is_some_and(|(x, y)| self.input.is_some_and(|s| !s.contains(x, y)));
         if self.ignoring != ignore {
@@ -617,8 +638,14 @@ impl Surface {
         }
     }
 
+    /// Where the window is, unless it is on its way out.
+    fn bounds(&self) -> Option<CGRect> {
+        let p = self.placement.filter(|_| self.leaving.is_none())?;
+        Some(p.bounds)
+    }
+
     fn interactive_cg(&self, region: Option<Rect>) -> Option<CGRect> {
-        let p = self.placement?;
+        let p = self.placement.filter(|_| self.leaving.is_none())?;
         let (x, y, w, h) = viewport::hit_rect_in_points(
             region,
             p.viewport,
@@ -632,6 +659,8 @@ impl Surface {
             window: Panel::new(false, pill)?,
             placement: None,
             ordered: false,
+            leaving: None,
+            faded: false,
             bitmap: None,
             input: None,
             ignoring: false,
@@ -641,11 +670,10 @@ impl Surface {
     }
     fn draw(
         &mut self,
-        pixels: &Pixmap,
+        pixels: Option<&Pixmap>,
         requested: Rect,
         display: Display,
         primary_height: f64,
-        dirty: bool,
         input: Option<InputShape>,
     ) -> Result<(), OverlayError> {
         let Display {
@@ -680,11 +708,18 @@ impl Surface {
             y: 0,
             ..requested
         };
-        let moved = self
-            .placement
-            .is_none_or(|old| old.viewport != viewport || old.scale != scale)
-            || self.frosted != self.glass.is_some();
+        let size = (requested.width, requested.height);
+        let kept = self.placement.filter(|old| {
+            let (from, to) = (old.viewport, viewport);
+            old.scale == scale
+                && old.requested == size
+                && from.crop_offset == to.crop_offset
+                && (from.screen.width, from.screen.height) == (to.screen.width, to.screen.height)
+                && self.frosted == self.glass.is_some()
+        });
+        let moved = kept.is_none();
         if moved {
+            let pixels = pixels.ok_or_else(|| OverlayError::Backend("HUD bitmap".into()))?;
             let bitmap = Bitmap::new(crop, rect(0., 0., frame.size.width, frame.size.height))?;
             bitmap.upload(area, pixels)?;
             tracking(bitmap.view)?;
@@ -710,9 +745,15 @@ impl Surface {
             });
             self.window.place(frame, bitmap.view, glass);
             self.bitmap = Some(bitmap);
-        } else if dirty && let Some(bitmap) = &self.bitmap {
-            // Keep the tracking area stable through pulses and hover repaints.
-            bitmap.upload(area, pixels)?;
+        } else {
+            // Keep the tracking area stable through pulses, hover repaints and
+            // drags.
+            if let (Some(pixels), Some(bitmap)) = (pixels, &self.bitmap) {
+                bitmap.upload(area, pixels)?;
+            }
+            if kept.is_some_and(|old| old.viewport != viewport) {
+                unsafe { msg!(self.window.0, c"setFrameOrigin:", (), CGPoint => frame.origin) };
+            }
         }
         if changed || moved {
             unsafe {
@@ -728,16 +769,48 @@ impl Surface {
         );
         self.placement = Some(Placement {
             viewport,
+            requested: size,
             bounds,
             scale,
         });
         Ok(())
     }
-    fn order(&mut self, show: bool) {
-        let show = show && self.placement.is_some();
-        if self.ordered != show {
-            self.window.order(show);
-            self.ordered = show;
+    fn order(&mut self, show: bool, fade: bool) {
+        if show && self.placement.is_some() {
+            let back = self.leaving.take().is_some();
+            let new = !std::mem::replace(&mut self.ordered, true);
+            if !fade {
+                self.opaque();
+            } else if new {
+                unsafe { deskdive_window_alpha(self.window.0, 0.) };
+            }
+            if new {
+                self.window.order(true);
+            }
+            if fade && (new || back) {
+                self.fade(1.);
+            }
+        } else if self.ordered && fade {
+            if self.leaving.is_none() {
+                self.leaving = Some(Instant::now() + self.fade(0.));
+            }
+        } else if self.ordered {
+            self.window.order(false);
+            self.ordered = false;
+            self.leaving = None;
+            self.opaque();
+        }
+    }
+
+    fn fade(&mut self, alpha: f64) -> Duration {
+        self.faded = true;
+        Duration::from_secs_f64(unsafe { deskdive_window_fade(self.window.0, alpha) })
+    }
+
+    /// End any fade at once.
+    fn opaque(&mut self) {
+        if std::mem::take(&mut self.faded) {
+            unsafe { deskdive_window_alpha(self.window.0, 1.) };
         }
     }
 }
@@ -807,6 +880,35 @@ impl Windows {
             wake: None,
         })
     }
+    pub(super) fn fade_end(&self) -> Option<Instant> {
+        [self.pill.leaving, self.panel.leaving]
+            .into_iter()
+            .flatten()
+            .min()
+    }
+
+    fn finish_fades(&mut self, now: Instant) {
+        if self.fade_end().is_none_or(|at| now < at) {
+            return;
+        }
+        for surface in [&mut self.pill, &mut self.panel] {
+            if surface.leaving.is_some_and(|at| now >= at) {
+                surface.order(false, false);
+            }
+        }
+        self.settle();
+    }
+
+    /// Publish the windows that are left, or retire the canvas with the last.
+    fn settle(&mut self) {
+        if self.visible || self.fade_end().is_some() {
+            self.publish();
+        } else {
+            self.canvas.order(false);
+            HUD.lock().unwrap().publish(None);
+        }
+    }
+
     pub(super) fn set_control(&mut self, cue: ControlCue, border: bool) {
         self.control = (cue, border);
         self.sync_stage();
@@ -880,10 +982,10 @@ impl Windows {
     }
 
     fn canvas(&mut self, f: &Frame) -> Result<(), OverlayError> {
-        if f.patches.is_empty() {
+        if f.patches.is_empty() && !f.blank {
             return Ok(());
         }
-        if f.rebuild || self.tiles.is_empty() {
+        if f.rebuild || self.stage.is_none() {
             let mut x = 0f64;
             let mut y = 0f64;
             let mut right = 0f64;
@@ -901,7 +1003,6 @@ impl Windows {
                 right - x,
                 bottom - y,
             );
-            let mut tiles = Vec::new();
             let stage;
             unsafe {
                 let content = msg!(msg!(class(c"NSView"), c"alloc", Id), c"initWithFrame:", Id,
@@ -912,44 +1013,75 @@ impl Windows {
                     "Control stage",
                 )?);
                 for s in &f.screens {
-                    let crop = Rect {
-                        x: s.pixels.x - f.workspace.x,
-                        y: s.pixels.y - f.workspace.y,
-                        ..s.pixels
-                    };
-                    let r = s.points;
-                    let local = rect(
-                        r.origin.x - x,
-                        bottom - r.origin.y - r.size.height,
-                        r.size.width,
-                        r.size.height,
-                    );
-                    let tile = Bitmap::new(crop, local)?;
-                    if clamp_viewport(crop, f.patches[0].0).is_none_or(|(area, _)| area != crop) {
-                        return Err(OverlayError::Backend("Canvas layout changed".into()));
-                    }
-                    tile.upload(f.patches[0].0, &f.patches[0].1)?;
-                    msg!(content, c"addSubview:", (), Id => tile.view);
-                    tiles.push(tile);
-                    deskdive_stage_display(stage.0, local);
+                    deskdive_stage_display(stage.0, local_frame(s, (x, bottom)));
                 }
                 msg!(content, c"addSubview:", (), Id => stage.0);
+                // The old content view goes, and its tiles with it.
+                self.tiles.clear();
                 self.canvas.place(frame, content, None);
             }
-            self.tiles = tiles;
             self.screens.clone_from(&f.screens);
             self.origin = (x, bottom);
             // The old stage goes first, so it cannot undo what the new one hides.
             self.stage = None;
             self.stage = Some(stage);
             self.sync_stage();
-        } else {
-            for (area, pixels) in &f.patches {
-                for tile in &self.tiles {
-                    tile.upload(*area, pixels)?;
-                }
+        }
+        if f.blank {
+            for tile in self.tiles.drain(..) {
+                unsafe { msg!(tile.view, c"removeFromSuperview", ()) };
+            }
+        } else if self.tiles.is_empty() {
+            self.add_tiles(f.workspace)?;
+        }
+        for (area, pixels) in &f.patches {
+            for tile in &self.tiles {
+                tile.upload(*area, pixels)?;
             }
         }
+        Ok(())
+    }
+
+    /// Clear bitmaps under the stage, one for each display.
+    fn add_tiles(&mut self, workspace: Rect) -> Result<(), OverlayError> {
+        let Some(stage) = &self.stage else {
+            return Ok(());
+        };
+        let area = Rect {
+            x: 0,
+            y: 0,
+            ..workspace
+        };
+        let mut tiles = Vec::new();
+        for s in &self.screens {
+            let crop = Rect {
+                x: s.pixels.x - workspace.x,
+                y: s.pixels.y - workspace.y,
+                ..s.pixels
+            };
+            if clamp_viewport(crop, area).is_none_or(|(area, _)| area != crop) {
+                return Err(OverlayError::Backend("Canvas layout changed".into()));
+            }
+            tiles.push(Bitmap::new(crop, local_frame(s, self.origin))?);
+        }
+        for tile in &tiles {
+            unsafe {
+                let data = msg!(tile.rep, c"bitmapData", *mut u8);
+                if data.is_null() {
+                    return Err(OverlayError::Backend("NSBitmapImageRep data".into()));
+                }
+                let bytes = tile.crop.width as usize * tile.crop.height as usize * 4;
+                std::ptr::write_bytes(data, 0, bytes);
+            }
+        }
+        unsafe {
+            let content = msg!(stage.0, c"superview", Id);
+            for tile in &tiles {
+                msg!(content, c"addSubview:positioned:relativeTo:", (),
+                    Id => tile.view, isize => -1, Id => stage.0); // NSWindowBelow
+            }
+        }
+        self.tiles = tiles;
         Ok(())
     }
 
@@ -958,14 +1090,8 @@ impl Windows {
         let height = f.screens[0].points.size.height;
         // A card that asks for a decision keeps its opaque face.
         self.pill.frosted = f.face == FaceKind::Pill;
-        self.pill.draw(
-            &f.pill,
-            f.pill_bounds,
-            f.dock,
-            height,
-            f.pill_dirty,
-            f.pill_input,
-        )?;
+        self.pill
+            .draw(f.pill.as_ref(), f.pill_bounds, f.dock, height, f.pill_input)?;
         if let (Some(b), Some(placement)) = (f.candidate, self.pill.placement) {
             let (x, y, width, height) = candidate_rect(
                 (b.x, b.y, b.width, b.height),
@@ -979,14 +1105,8 @@ impl Windows {
         self.sync_stage();
         self.pointer.region = f.pill_input.map(|s| s.rect);
         if let Some((pixels, bounds)) = f.panel {
-            self.panel.draw(
-                &pixels,
-                bounds,
-                f.dock,
-                height,
-                f.panel_dirty,
-                f.panel_input,
-            )?;
+            self.panel
+                .draw(pixels.as_ref(), bounds, f.dock, height, f.panel_input)?;
         } else {
             self.panel.placement = None;
             self.panel.input = None;
@@ -1001,13 +1121,20 @@ impl Windows {
             {
                 HUD.lock().unwrap().begin_show();
             }
-            self.pill.order(true);
-            self.panel.order(true);
+            // A card that asks for a decision is opaque from its first frame.
+            // Otherwise a pill that is waking up goes on doing so.
+            let fade = f.face != FaceKind::Trusted;
+            let kept = self.pill.ordered && self.pill.placement.is_some();
+            self.pill.order(true, fade && kept);
+            self.panel.order(true, fade);
+            // Leaving windows let go of the mouse before they are published.
+            self.panel.hover(cursor, self.panel_drag);
             self.publish();
         }
         Ok(())
     }
     fn publish(&self) {
+        let corner = self.panel.ordered && self.panel.ignoring && self.panel.bounds().is_some();
         let ids = [
             self.canvas.id(),
             if self.pill.ordered {
@@ -1031,28 +1158,34 @@ impl Windows {
             // The event tap watches one pass-through surface at a time.
             // While over a clear sheet corner it must wake the main loop
             // on re-entry, even with no visible Pill in tray-only mode.
-            pill_surface: if self.panel.ordered && self.panel.ignoring {
-                self.panel.placement.map(|p| p.bounds)
+            pill_surface: if corner {
+                self.panel.bounds()
             } else {
-                self.pill.placement.map(|p| p.bounds)
+                self.pill.bounds()
             },
-            pill_ignoring: self.pill.ignoring && !(self.panel.ordered && self.panel.ignoring),
+            pill_ignoring: self.pill.ignoring && !corner,
             panel: self.panel.interactive_cg(self.panel.input.map(|s| s.rect)),
         }));
     }
-    pub(super) fn set_visible(&mut self, visible: bool) -> Result<(), OverlayError> {
-        if self.visible == visible {
-            return Ok(());
+    /// Without a fade, the windows are on or off the screen when this returns.
+    pub(super) fn show(&mut self, visible: bool, fade: bool) {
+        let cut = !visible && !fade && self.fade_end().is_some();
+        if self.visible == visible && !cut {
+            return;
         }
         if visible {
             HUD.lock().unwrap().begin_show();
+            self.canvas.order(true);
         }
         self.visible = visible;
-        self.canvas.order(visible);
-        self.pill.order(visible);
-        self.panel.order(visible);
+        self.pill.order(visible, fade);
+        self.panel.order(visible, fade);
         self.sync_stage();
         if visible {
+            // Fading out let go of the mouse.
+            let cursor = crate::desktop::macos::current_pointer();
+            self.pill.hover(cursor, self.pointer.dragging());
+            self.panel.hover(cursor, self.panel_drag);
             self.publish();
             if self.editing {
                 unsafe {
@@ -1060,9 +1193,12 @@ impl Windows {
                 }
             }
         } else {
-            HUD.lock().unwrap().publish(None);
+            if fade {
+                self.pill.hover(None, false);
+                self.panel.hover(None, false);
+            }
+            self.settle();
         }
-        Ok(())
     }
     fn blur(&mut self, temporary: bool) {
         self.editing = false;
@@ -1249,7 +1385,7 @@ impl Windows {
 impl Drop for Windows {
     fn drop(&mut self) {
         self.blur(false);
-        let _ = self.set_visible(false);
+        self.show(false, false);
         // The tray outlives the HUD in a resident process.
         NativeOverlay::mark_status_items(false);
     }

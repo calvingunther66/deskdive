@@ -3,19 +3,21 @@
 #[cfg(any(target_os = "macos", test))]
 use cosmic_text::Cursor;
 use cosmic_text::{
-    Align, Attrs, Buffer, Color, Ellipsize, EllipsizeHeightLimit, FontSystem, Metrics, Shaping,
+    Align, Buffer, Color, Ellipsize, EllipsizeHeightLimit, FontSystem, Metrics, Shaping,
     SwashCache, Weight, Wrap,
 };
 use tiny_skia::{FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, Stroke, Transform};
 
 use super::*;
-use crate::i18n::{I18nCatalog, MsgKey};
+use crate::i18n::{I18nCatalog, MsgKey, measure::ui_attrs};
 
 const INK: Color = Color::rgb(244, 241, 234);
 const MUTED: Color = Color::rgb(194, 191, 184);
 const ACCENT: Color = Color::rgb(217, 78, 40);
 /// On system glass, matching the pointer and glow in macos/stage.m.
 pub(super) const ORANGE: Color = Color::rgb(255, 107, 44);
+/// A button at rest on glass.
+pub(super) const PLATE: Color = Color::rgba(255, 255, 255, 34);
 const GLASS_GLOW: Color = Color::rgb(125, 211, 252);
 const GLASS_LINE: Color = Color::rgb(240, 249, 255);
 const SOFT_SHADOW: Color = Color::rgb(15, 23, 42);
@@ -298,9 +300,10 @@ pub(super) fn draw_text(
     } else {
         Ellipsize::End(limit)
     });
+    let text = text.lines().next().unwrap_or_default();
     buffer.set_text(
-        text.lines().next().unwrap_or_default(),
-        &Attrs::new().weight(weight),
+        text,
+        &ui_attrs(text, weight),
         Shaping::Advanced,
         Some(align),
     );
@@ -330,7 +333,7 @@ fn wrap_text(
     buffer.set_wrap(Wrap::WordOrGlyph);
     buffer.set_text(
         text,
-        &Attrs::new().weight(weight),
+        &ui_attrs(text, weight),
         Shaping::Advanced,
         Some(Align::Left),
     );
@@ -401,6 +404,11 @@ impl Renderer {
         }
     }
 
+    /// The agent's color: its pointer and glow on system glass.
+    fn accent(&self) -> Color {
+        if self.glass { ORANGE } else { ACCENT }
+    }
+
     fn text(
         &mut self,
         pixels: &mut Pixmap,
@@ -459,7 +467,12 @@ impl Renderer {
     ) -> Rect {
         let mut buffer = Buffer::new_empty(Metrics::new(14. * scale, field.height as f32));
         buffer.set_wrap(Wrap::None);
-        buffer.set_text(text, &Attrs::new(), Shaping::Advanced, Some(Align::Left));
+        buffer.set_text(
+            text,
+            &ui_attrs(text, Weight::NORMAL),
+            Shaping::Advanced,
+            Some(Align::Left),
+        );
         buffer.shape_until_scroll(&mut self.fonts, false);
         let run = buffer.layout_runs().next();
         let position = |index| {
@@ -680,6 +693,7 @@ impl Renderer {
                 (y - workspace.y) as f32 + 0.5,
             )
         };
+        let accent = self.accent();
         let ends = |step: &ConfirmPreview| match step.geometry {
             PreviewGeometry::Target(t) => (t.point, t.point),
             PreviewGeometry::Drag { from, to } => (from, to),
@@ -692,7 +706,7 @@ impl Renderer {
                     dash: tiny_skia::StrokeDash::new(vec![5. * scale, 4. * scale], 0.),
                     ..Default::default()
                 };
-                for (width, color) in [(3.5, alpha(COAL, 0.9)), (1.5, ACCENT)] {
+                for (width, color) in [(3.5, alpha(COAL, 0.9)), (1.5, accent)] {
                     style.width = width * scale;
                     canvas.stroke_path(&path, &paint(color), &style, Transform::identity(), None);
                 }
@@ -702,7 +716,7 @@ impl Renderer {
             pixels: canvas,
             damage: vec![],
             scale,
-            tint: ACCENT,
+            tint: accent,
         };
         let mut occupied = Vec::new();
         for step in steps {
@@ -711,7 +725,7 @@ impl Renderer {
             let mut draw = |path: Option<Path>, width: f32| {
                 if let Some(path) = path {
                     stroke(marks.pixels, &path, alpha(COAL, 0.9), (width + 2.) * scale);
-                    stroke(marks.pixels, &path, ACCENT, width * scale);
+                    stroke(marks.pixels, &path, accent, width * scale);
                 }
             };
             match step.geometry {
@@ -753,7 +767,7 @@ impl Renderer {
                     Some(t) => format!("{index}  {t}"),
                     None => index.to_string(),
                 };
-                self.marker(&mut marks, workspace, point, &label, ACCENT, &mut occupied);
+                self.marker(&mut marks, workspace, point, &label, accent, &mut occupied);
             }
         }
     }
@@ -897,7 +911,11 @@ impl Renderer {
                 );
             }
         } else {
-            fill(p, &PathBuilder::from_circle(x, y, 4. * s).unwrap(), ACCENT);
+            fill(
+                p,
+                &PathBuilder::from_circle(x, y, 4. * s).unwrap(),
+                self.accent(),
+            );
         }
         let mut cell = Rect {
             x: if layout.card.is_some() {
@@ -955,7 +973,7 @@ impl Renderer {
         let mut p = raster(layout.bounds)?;
         let radius = layout.radius();
         let glass = self.glass && layout.card.is_none();
-        let accent = if glass { ORANGE } else { ACCENT };
+        let accent = self.accent();
         if glass {
             scrim(&mut p, radius, s);
         } else {
@@ -974,7 +992,7 @@ impl Renderer {
             };
             let pad = px(2.) + px(0.75).max(1);
             if let Some(path) = rounded(inset(b, pad, pad), radius.saturating_sub(pad) as f32) {
-                stroke(&mut p, &path, ACCENT, 2. * s);
+                stroke(&mut p, &path, accent, 2. * s);
             }
             let bottom =
                 (card.summary.y as u32 + card.summary.height).saturating_sub(card.overflow);
@@ -1057,7 +1075,14 @@ impl Renderer {
                 (layout.confirm, card.accept, INK, COAL),
             ] {
                 if let Some(r) = r
-                    && let Some(path) = rounded(r, 10. * s)
+                    && let Some(path) = rounded(
+                        r,
+                        if self.glass {
+                            r.height as f32 / 2.
+                        } else {
+                            10. * s
+                        },
+                    )
                 {
                     fill(&mut p, &path, bg);
                     self.text(
@@ -1228,11 +1253,13 @@ impl Renderer {
             self.recording_mark(&mut p, layout, mark);
         }
         if let Some(b) = layout.stop {
-            if glass && let Some(button) = rounded(b, b.height as f32 / 2.) {
-                fill(&mut p, &button, Color::rgba(255, 255, 255, 34));
+            if self.glass
+                && let Some(button) = rounded(b, b.height as f32 / 2.)
+            {
+                fill(&mut p, &button, PLATE);
             }
             let square = Rect {
-                x: b.x + px(if glass { 11. } else { 8. }) as i32,
+                x: b.x + px(if self.glass { 11. } else { 8. }) as i32,
                 y: b.y + (b.height.saturating_sub(px(10.)) / 2) as i32,
                 width: px(10.),
                 height: px(10.),
@@ -1249,7 +1276,7 @@ impl Renderer {
                 &mut p,
                 label,
                 c.text(super::layout::stop_label(state)),
-                if glass {
+                if self.glass {
                     INK
                 } else {
                     Color::rgb(255, 182, 156)
@@ -1486,6 +1513,7 @@ impl Renderer {
             marks.ring(point(p), 28. - 20. * (1. - t).powi(3), 1. - t);
         }
         if let Some(text) = &cues.shortcut {
+            let text = &layout::chord_label(text.split('+'));
             let mut badge = layout.badge(&mut self.fonts, text);
             badge.x -= workspace.x;
             badge.y -= workspace.y;
@@ -1514,6 +1542,46 @@ impl Renderer {
 mod tests {
     use super::*;
     use crate::daemon::{AgentPermissionRequest, JobRef};
+
+    #[test]
+    fn glass_cards_share_the_agent_color_and_the_filled_stop() {
+        let mut renderer = Renderer::new();
+        renderer.glass = true;
+        let host = Rect {
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+        };
+        for (pill, presentation) in cards("Send report") {
+            let scene = Scene {
+                revision: 1,
+                bounds: host,
+                shapes: vec![],
+                pill,
+            };
+            let frame = renderer
+                .render(&scene, host, host, &presentation, 0)
+                .unwrap();
+            let rgb = |x, y| {
+                let c = frame.pill.pixel(x, y).unwrap();
+                (c.red(), c.green(), c.blue())
+            };
+            assert!((0..12).any(|x| rgb(x, 38) == (255, 107, 44)));
+            let stop = frame.layout.stop.unwrap();
+            let y = (stop.y + stop.height as i32 / 2) as u32;
+            assert!(rgb(stop.x as u32 + 4, y).0 > rgb(stop.x as u32 - 4, y).0 + 20);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn hud_text_is_spaced_close_to_native_labels() {
+        // NSFont sets this 99.5 pt wide. Without tracking it came out near 89.
+        let mut fonts = font_system();
+        let (width, _) = measure_text(&mut fonts, "Confirm action", None, 1., Weight::SEMIBOLD);
+        assert!((94..=102).contains(&width), "{width}");
+    }
 
     fn cards(summary: &str) -> [(PillState, HudPresentation); 2] {
         let prompt = ReviewPrompt {
@@ -1791,7 +1859,7 @@ mod tests {
                                 Buffer::new_empty(Metrics::new(14. * scale, 36. * scale));
                             sample.set_text(
                                 label,
-                                &Attrs::new().weight(Weight::BOLD),
+                                &ui_attrs(label, Weight::BOLD),
                                 Shaping::Advanced,
                                 None,
                             );

@@ -110,37 +110,87 @@ impl CardLayout {
     }
 }
 
+/// Mac menus write a chord as symbols: modifiers in a fixed order, then the key.
+pub(super) fn chord_label<'a>(keys: impl IntoIterator<Item = &'a str>) -> String {
+    let keys: Vec<_> = keys.into_iter().collect();
+    if cfg!(target_os = "macos") {
+        mac_chord(&keys)
+    } else {
+        None
+    }
+    .unwrap_or_else(|| keys.join("+"))
+}
+
+/// None for anything but modifiers and one last key. A review must never hide a key.
+fn mac_chord(keys: &[&str]) -> Option<String> {
+    let (key, modifiers) = keys.split_last()?;
+    let mut held = [false; 5];
+    for modifier in modifiers {
+        let slot = match modifier.to_ascii_lowercase().as_str() {
+            "fn" => 0,
+            "ctrl" | "control" => 1,
+            "alt" | "option" => 2,
+            "shift" => 3,
+            "cmd" | "command" | "meta" | "super" | "win" => 4,
+            _ => return None,
+        };
+        held[slot] = true;
+    }
+    let mut label: String = ["fn ", "⌃", "⌥", "⇧", "⌘"]
+        .into_iter()
+        .zip(held)
+        .filter_map(|(symbol, held)| held.then_some(symbol))
+        .collect();
+    let name = key.to_ascii_lowercase();
+    label.push_str(match name.as_str() {
+        "enter" | "return" => "↩",
+        "tab" => "⇥",
+        "esc" | "escape" => "⎋",
+        "backspace" => "⌫",
+        "delete" | "del" => "⌦",
+        "left" | "arrowleft" => "←",
+        "right" | "arrowright" => "→",
+        "up" | "arrowup" => "↑",
+        "down" | "arrowdown" => "↓",
+        "space" => "Space",
+        _ if key.chars().count() == 1 => return Some(label + &key.to_uppercase()),
+        _ => key,
+    });
+    Some(label)
+}
+
 fn line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn review_text(
-    c: I18nCatalog,
-    d: &ReviewDetails,
-    preview: Option<&ConfirmPreview>,
-) -> (String, String) {
+fn review_text(c: I18nCatalog, d: &ReviewDetails) -> (String, String) {
     use crate::desktop::MouseButton;
     use MsgKey::*;
     use ReviewAction::*;
     let mut title = match &d.action {
         StillExport => c.text(ReviewStillExport).into(),
         Move => c.text(ReviewMove).into(),
-        Click { button, count } => c
-            .text(ReviewClick)
-            .replace(
+        Click { button, count } => {
+            let click = c.text(ReviewClick).replace(
                 "{button}",
                 c.text(match button {
                     MouseButton::Left => ReviewLeftButton,
                     MouseButton::Middle => ReviewMiddleButton,
                     MouseButton::Right => ReviewRightButton,
                 }),
-            )
-            .replace("{count}", &count.to_string()),
+            );
+            if *count == 1 {
+                click
+            } else {
+                format!("{click} ×{count}")
+            }
+        }
         Drag => c.text(ReviewDrag).into(),
         Scroll { delta } => c.text(ReviewScroll).replace("{delta}", &delta.to_string()),
-        Key { chord } => c
-            .text(ReviewKey)
-            .replace("{chord}", &line(&chord.join("+"))),
+        Key { chord } => c.text(ReviewKey).replace(
+            "{chord}",
+            &line(&chord_label(chord.iter().map(String::as_str))),
+        ),
         Text { characters } => c
             .text(ReviewText)
             .replace("{count}", &characters.to_string()),
@@ -171,20 +221,6 @@ fn review_text(
             c.text(ReviewDisplay)
                 .replace("{number}", &index.saturating_add(1).to_string()),
         );
-    }
-    if let Some(preview) = preview {
-        let point = |(x, y): (i32, i32)| {
-            c.text(ReviewPoint)
-                .replace("{x}", &x.to_string())
-                .replace("{y}", &y.to_string())
-        };
-        context.push(match preview.geometry {
-            PreviewGeometry::Target(target) => point(target.point),
-            PreviewGeometry::Drag { from, to } => c
-                .text(ReviewVector)
-                .replace("{from}", &point(from))
-                .replace("{to}", &point(to)),
-        });
     }
     let mut lines = Vec::new();
     if !context.is_empty() {
@@ -376,7 +412,7 @@ impl PillLayout {
             recording: None,
             live_width: 0,
         };
-        let stop_w = (34.
+        let stop_w = (37.
             + (render::measure_text(fonts, c.text(stop_label(state)), None, s, Weight::SEMIBOLD).0
                 as f32
                 / s))
@@ -510,21 +546,22 @@ impl PillLayout {
         let host = self.host;
         let dx = host.width.saturating_sub(self.bounds.width);
         let dy = host.height.saturating_sub(self.bounds.height);
+        let margin = |room: u32| ((12. * self.scale).round() as u32).min(room / 2);
         if let Some((x, y)) = drag {
             self.bounds.x = x.clamp(host.x, host.x.saturating_add_unsigned(dx));
             self.bounds.y = y.clamp(host.y, host.y.saturating_add_unsigned(dy));
             return;
         }
         let left = match anchor {
-            Some(TopLeft | MiddleLeft | BottomLeft) => 0,
-            Some(_) => dx,
+            Some(TopLeft | MiddleLeft | BottomLeft) => margin(dx),
+            Some(_) => dx - margin(dx),
             // Keep the live Stop edge when the editor or transcript grows.
             None => (host.width.saturating_sub(self.live_width) / 2 + self.live_width)
                 .saturating_sub(self.bounds.width),
         };
         let top = match anchor {
             Some(MiddleLeft | MiddleRight) => dy / 2,
-            Some(BottomLeft | BottomRight) => dy,
+            Some(BottomLeft | BottomRight) => dy - margin(dy),
             _ => top_offset.min(dy),
         };
         self.bounds.x = host.x.saturating_add_unsigned(left);
@@ -630,19 +667,18 @@ impl PillLayout {
                     }),
                 )
             } else {
-                let (prompt, preview) = match presentation {
+                let prompt = match presentation {
                     HudPresentation::Trusted(TrustedPresentation::DesktopReview {
-                        prompt,
-                        preview,
-                    }) => (prompt, preview.as_ref()),
+                        prompt, ..
+                    }) => prompt,
                     _ => {
                         let PillState::Reviewing(prompt) = state else {
                             unreachable!()
                         };
-                        (prompt, None)
+                        prompt
                     }
                 };
-                let (title, detail) = review_text(c, &prompt.details, preview);
+                let (title, detail) = review_text(c, &prompt.details);
                 (title, detail, BtnConfirm, BtnCancel, true)
             };
         let (accept, decline) = (c.text(accept), c.text(decline));
@@ -887,13 +923,49 @@ mod tests {
             effect: None,
         };
         let c = I18nCatalog::new(crate::i18n::Locale::De);
-        let (_, body) = review_text(c, &details, None);
+        let (_, body) = review_text(c, &details);
         assert!(
             body.contains(
                 &c.text(MsgKey::ReviewUnknownFocus)
                     .replace("{application}", "Editor")
             )
         );
+    }
+
+    #[test]
+    fn a_click_reads_as_one_phrase_and_counts_only_repeats() {
+        let c = I18nCatalog::new(Locale::En);
+        let title = |count| {
+            let details = ReviewDetails {
+                action: ReviewAction::Click {
+                    button: crate::desktop::MouseButton::Left,
+                    count,
+                },
+                application: None,
+                target: Some("Save".into()),
+                display: None,
+                effect: None,
+            };
+            review_text(c, &details).0
+        };
+        assert_eq!(title(1), "Left click  Save");
+        assert_eq!(title(2), "Left click ×2  Save");
+    }
+
+    #[test]
+    fn mac_chords_use_menu_order_and_never_drop_a_key() {
+        for (keys, label) in [
+            (&["cmd", "shift", "s"][..], "⇧⌘S"),
+            (&["Command", "Option", "Control", "Escape"], "⌃⌥⌘⎋"),
+            (&["backspace"], "⌫"),
+            (&["delete"], "⌦"),
+            (&["ctrl", "F5"], "⌃F5"),
+            (&["cmd"], "cmd"),
+        ] {
+            assert_eq!(mac_chord(keys).as_deref(), Some(label), "{keys:?}");
+        }
+        assert_eq!(mac_chord(&["a", "b"]), None);
+        assert_eq!(chord_label(["a", "b"]), "a+b");
     }
 
     fn scene() -> Scene {

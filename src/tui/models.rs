@@ -435,9 +435,10 @@ impl ProviderForm {
         }
         Ok(())
     }
-    pub fn paste(&mut self, text: &str) {
-        if let Input::Edit(editor) = &mut self.input {
-            editor.insert(text);
+    pub fn editor(&mut self) -> Option<&mut Editor> {
+        match &mut self.input {
+            Input::Edit(editor) => Some(editor),
+            _ => None,
         }
     }
     pub fn writing(&self) -> bool {
@@ -713,9 +714,9 @@ const ACTIONS: [Hint; 6] = [
     ("a", K::ModelsAdd),
 ];
 impl Models {
-    pub fn paste(&mut self, text: &str) {
+    pub fn editor(&mut self) -> Option<&mut Editor> {
         match &mut self.view {
-            View::Form(form) => form.paste(text),
+            View::Form(form) => form.editor(),
             View::Binding {
                 input: Input::Edit(editor),
                 ..
@@ -723,8 +724,8 @@ impl Models {
             | View::Key {
                 editor: Some(editor),
                 ..
-            } => editor.insert(text),
-            _ => {}
+            } => Some(editor),
+            _ => None,
         }
     }
     pub fn root(&self) -> bool {

@@ -48,6 +48,21 @@ pub(super) fn uses_frame_coordinates(update: &Update) -> bool {
     }
 }
 
+/// Tell the client why typing was refused, so that it does not retry blindly.
+pub(super) fn entry_blocked(evidence: &TextEntryEvidence) -> &'static str {
+    match evidence {
+        TextEntryEvidence::Protected => {
+            "Text entry blocked: a password field has focus, or an app has turned on secure keyboard input. Ask the person at the computer to finish there."
+        }
+        TextEntryEvidence::UnknownFocus { .. } => {
+            "Text entry blocked: the app in front reports no focused control. Click the text field, then try again."
+        }
+        _ => {
+            "Text entry blocked: the focused control could not be read. Click the text field, then try again."
+        }
+    }
+}
+
 /// Final disposition of one step, including the repeat guard.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AdmissionDecision {
@@ -98,18 +113,17 @@ impl SafetyAdmission {
         if self.repeated {
             return Ok(AdmissionDecision::RepeatBlocked);
         }
-        let entry = if gate::protected_entry(update)
-            && work
-                .desktop
-                .capabilities()
-                .intervention
-                .is_some_and(|monitor| monitor.source == InterventionSource::QuartzEventTap)
-        {
+        let quartz = work
+            .desktop
+            .capabilities()
+            .intervention
+            .is_some_and(|monitor| monitor.source == InterventionSource::QuartzEventTap);
+        let entry = if quartz && gate::protected_entry(update) {
             match work.wait(work.desktop.text_entry_evidence()).await? {
                 TextEntryEvidence::Clear => Some(TextEntryEvidence::Clear),
                 focus @ TextEntryEvidence::UnknownFocus { .. } => Some(focus),
-                TextEntryEvidence::Protected | TextEntryEvidence::Unavailable => {
-                    return Ok(AdmissionDecision::Block("Text entry blocked".into()));
+                blocked @ (TextEntryEvidence::Protected | TextEntryEvidence::Unavailable) => {
+                    return Ok(AdmissionDecision::Block(entry_blocked(&blocked).into()));
                 }
             }
         } else {
@@ -126,8 +140,13 @@ impl SafetyAdmission {
         };
         // A decider never receives an opportunity to waive the mandatory floor.
         if !floor {
+            let needs_screen = work.decider.risk_needs_screen(update);
             let (editable, frame) = match update {
-                Update::Ready(Action::Text(_)) if mode == ExecutionMode::Standard => {
+                // Quartz never reports an editable control, so a capture for it
+                // could not change the decision.
+                Update::Ready(Action::Text(_))
+                    if mode == ExecutionMode::Standard && needs_screen && !quartz =>
+                {
                     // Focus evidence is optional: unavailable capture stays None (fail-closed)
                     // instead of aborting before execution or post-action verification.
                     let editable = match risk_capture(work).await {
@@ -140,7 +159,9 @@ impl SafetyAdmission {
                 Update::Ready(Action::Click {
                     target: Target::Point(_),
                     ..
-                }) if self.visual_context => (None, Some(risk_capture(work).await?.frame)),
+                }) if self.visual_context && needs_screen => {
+                    (None, Some(risk_capture(work).await?.frame))
+                }
                 _ => (None, None),
             };
             let input = RiskInput {

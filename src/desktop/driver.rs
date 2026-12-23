@@ -45,6 +45,8 @@ struct Slot {
 }
 
 pub(super) trait Driver: Clone + Send + Sync + 'static {
+    /// Only the in-memory desktop reads old pixels back. Actions need metadata.
+    const KEEPS_FRAMES: bool = false;
     fn core(&self) -> &DesktopCore;
     fn monitors(&self) -> Result<Vec<MonitorInfo>, DesktopError>;
     fn capture(&self, bounds: Rect) -> Result<RgbaImage, DesktopError>;
@@ -212,8 +214,8 @@ fn observe(driver: &impl Driver, request: CaptureRequest) -> Result<Observation,
     observe_inner(driver, request, true)
 }
 
-fn observe_inner(
-    driver: &impl Driver,
+fn observe_inner<D: Driver>(
+    driver: &D,
     request: CaptureRequest,
     publish: bool,
 ) -> Result<Observation, DesktopError> {
@@ -261,6 +263,7 @@ fn observe_inner(
             pointer,
         });
     }
+    let retain = D::KEEPS_FRAMES;
     let core = driver.core();
     let mut history = core.history.lock().unwrap();
     let obs = Observation {
@@ -279,7 +282,7 @@ fn observe_inner(
     // Reserve the new allocation first. Count Vec capacity, including any
     // unused space in native buffers, and drop old Arcs before insertion.
     let bytes = obs.frame.as_raw().capacity();
-    let cache = bytes <= FRAME_HISTORY_BYTES;
+    let cache = retain && bytes <= FRAME_HISTORY_BYTES;
     let mut free = if cache {
         FRAME_HISTORY_BYTES - bytes
     } else {
@@ -523,12 +526,13 @@ impl<D: Driver> Action<'_, D> {
                         return Err(DesktopError::Cancelled);
                     }
                     self.driver.click_count(i);
-                    self.set(Held::Button(*button), true)?;
+                    // Like a drag, press at the target. The reported cursor can lag.
+                    self.set_at(Held::Button(*button), true, Some(target))?;
                     let pressed = Instant::now();
                     next_press = pressed + Duration::from_millis(50);
                     self.wait_until(pressed + Duration::from_millis(hold))
                         .await?;
-                    self.set(Held::Button(*button), false)?;
+                    self.set_at(Held::Button(*button), false, Some(target))?;
                 }
                 self.driver.click_count(0);
             }
@@ -872,5 +876,34 @@ mod tests {
                 ("button_at", MouseButton::Left, false, Some(to)),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn clicks_post_both_edges_at_the_resolved_target() {
+        let driver = RecordedDrag::default();
+        let frame = driver.observe(CaptureRequest::default()).await.unwrap();
+        let at = (120, 80);
+        let click = Primitive::Click {
+            point: NormPoint::from_pixel(frame.bounds, at.0, at.1).unwrap(),
+            button: MouseButton::Left,
+            count: 2,
+        };
+        driver
+            .apply(frame.observation_id, click, CancellationToken::new())
+            .await
+            .unwrap();
+        let edge = |pressed| ("button_at", MouseButton::Left, pressed, Some(at));
+        assert_eq!(
+            *driver.events.lock().unwrap(),
+            [edge(true), edge(false), edge(true), edge(false)]
+        );
+    }
+
+    #[tokio::test]
+    async fn native_history_keeps_metadata_without_pixels() {
+        let driver = RecordedDrag::default();
+        driver.observe(CaptureRequest::default()).await.unwrap();
+        assert_eq!(driver.core().metadata().len(), 1);
+        assert!(driver.core().observations().is_empty());
     }
 }

@@ -9,6 +9,11 @@ pub(super) enum InputUse {
     Actuating,
 }
 
+/// Slow movement counts as one gesture until the hand rests this long.
+const MOTION_REST: Duration = Duration::from_millis(250);
+/// How long a Resume click may wait for the restarted monitor to prove itself.
+const RESUME_WAIT: Duration = Duration::from_secs(10);
+
 impl Owner {
     /// When to stop watching input. Between steps it stays on, so that a person
     /// can still take over while the model thinks.
@@ -59,6 +64,57 @@ impl Owner {
             None => {}
             Some(Some(Ok(event))) => self.input(event).await,
             Some(failure) => self.monitor_failed(failure.and_then(Result::err)).await,
+        }
+    }
+
+    /// Nobody has used the desktop for a while. The ID and bounds stay to fence
+    /// the next action, and `Work::before` fetches new pixels for it.
+    pub(super) fn release_frames(&mut self) {
+        // Input goes unseen from here on, so the focus can move unnoticed.
+        self.acted = None;
+        if self.dialogue.is_some() {
+            return;
+        }
+        let empty = Arc::new(image::RgbaImage::new(0, 0));
+        for held in [&mut self.last, &mut self.client_observation]
+            .into_iter()
+            .flatten()
+        {
+            held.frame = empty.clone();
+        }
+    }
+
+    /// A restarted monitor must report physical input before anything can act.
+    pub(super) fn reconnect_monitor(
+        &mut self,
+        inputs: &mut BoxStream<'static, Result<InputEvent, DesktopError>>,
+    ) {
+        if self.monitor == MonitorState::Failed {
+            *inputs = self.desktop.events();
+            self.monitor = MonitorState::AwaitingPhysicalInput;
+        }
+    }
+
+    /// Resume was clicked on the desktop. After a monitor failure, the next
+    /// physical event completes it, so that nobody has to click twice.
+    pub(super) async fn resume_clicked(
+        &mut self,
+        inputs: &mut BoxStream<'static, Result<InputEvent, DesktopError>>,
+    ) {
+        if self.monitor == MonitorState::Healthy {
+            let _ = self.resume().await;
+        } else {
+            self.reconnect_monitor(inputs);
+            self.resume_by = Some(Instant::now() + RESUME_WAIT);
+        }
+    }
+
+    pub(super) async fn monitor_proved(&mut self, event: &InputEvent) {
+        self.monitor = MonitorState::Healthy;
+        if self.resume_by.take().is_some_and(|by| Instant::now() <= by)
+            && !event.is_interrupting_escape(true)
+        {
+            let _ = self.resume().await;
         }
     }
 
@@ -185,6 +241,16 @@ impl Owner {
         true
     }
 
+    fn drifted(&mut self, at: Instant, dx: f64, dy: f64) -> bool {
+        let (x, y) = match self.drift {
+            Some((last, x, y)) if at.saturating_duration_since(last) <= MOTION_REST => (x, y),
+            _ => (0., 0.),
+        };
+        let (x, y) = (x + dx, y + dy);
+        self.drift = Some((at, x, y));
+        dx.hypot(dy).max(x.hypot(y)) > self.config.deadband_px
+    }
+
     pub(super) async fn input(&mut self, event: InputEvent) {
         if !event
             .source
@@ -193,6 +259,15 @@ impl Owner {
             return;
         }
         let physical = event.source == InputSource::Physical;
+        // The focus may have moved, so the client must look again. Off macOS it
+        // can also follow the pointer.
+        if match event.kind {
+            InputKind::Key { pressed, .. } | InputKind::Button { pressed, .. } => pressed,
+            InputKind::Motion { .. } => !cfg!(target_os = "macos"),
+            InputKind::Scroll { .. } => false,
+        } {
+            self.acted = None;
+        }
         if physical && self.input_use != InputUse::Actuating && self.pointing_input(&event).await {
             return;
         }
@@ -206,7 +281,7 @@ impl Owner {
             || self.status.state == Running
             || (matches!(self.status.state, Ready | Listening)
                 && (self.authority.current_owner().is_some() || self.browser_check.is_some()))
-            || self.job.is_some() && self.pending.is_none()
+            || self.job.is_some() && !self.observing && self.pending.is_none()
             || (self.status.state == Listening
                 && self.takeover_until.is_some_and(|until| event.at <= until));
         let takeover = match event.kind {
@@ -251,9 +326,7 @@ impl Owner {
             InputKind::Key { pressed, .. } => pressed,
             // The user must be able to move the pointer to a trusted decision.
             InputKind::Motion { dx, dy } => {
-                running
-                    && dx.hypot(dy) > self.config.deadband_px
-                    && self.overlay.active_trusted().is_none()
+                running && self.overlay.active_trusted().is_none() && self.drifted(event.at, dx, dy)
             }
             InputKind::Button {
                 pressed,

@@ -2,8 +2,8 @@
 
 use crate::desktop::{MonitorInfo, Observation, Rect, WindowInfo};
 
-pub const GRID_WIDTH: usize = 256;
-pub const GRID_HEIGHT: usize = 160;
+use deskdive_raster::bin;
+pub use deskdive_raster::{GRID_HEIGHT, GRID_WIDTH};
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct FrameSignature {
@@ -125,48 +125,9 @@ impl TransmittedObservations {
     }
 }
 
-fn bin(i: usize, count: usize, size: u32) -> std::ops::Range<u32> {
-    let edge = |n: usize| (n as u64 * u64::from(size) / count as u64) as u32;
-    let start = edge(i);
-    start..edge(i + 1).max(start + 1)
-}
-
 impl FrameSignature {
     pub fn new(frame: &image::RgbaImage) -> Self {
-        let mut luma = Box::new([0; GRID_WIDTH * GRID_HEIGHT]);
-        let (width, height) = frame.dimensions();
-        // Average all pixels in each bin. Repeat source pixels for tiny captures.
-        if width != 0 && height != 0 {
-            let raw = frame.as_raw();
-            let stride = width as usize * 4;
-            let x_bins: [(usize, usize); GRID_WIDTH] = std::array::from_fn(|gx| {
-                let xs = bin(gx, GRID_WIDTH, width);
-                (xs.start as usize, xs.end as usize)
-            });
-            for gy in 0..GRID_HEIGHT {
-                let ys = bin(gy, GRID_HEIGHT, height);
-                let y_count = ys.len() as u64;
-                let mut row_sums = [0u64; GRID_WIDTH];
-                for y in ys {
-                    let row_start = y as usize * stride;
-                    let row = &raw[row_start..row_start + stride];
-                    for (sum, &(x0, x1)) in row_sums.iter_mut().zip(&x_bins) {
-                        let (mut r, mut g, mut b) = (0u32, 0u32, 0u32);
-                        for px in row[x0 * 4..x1 * 4].as_chunks::<4>().0 {
-                            r += u32::from(px[0]);
-                            g += u32::from(px[1]);
-                            b += u32::from(px[2]);
-                        }
-                        *sum += 77 * u64::from(r) + 150 * u64::from(g) + 29 * u64::from(b);
-                    }
-                }
-                let luma_row = &mut luma[gy * GRID_WIDTH..(gy + 1) * GRID_WIDTH];
-                for ((cell, &sum), &(x0, x1)) in luma_row.iter_mut().zip(&row_sums).zip(&x_bins) {
-                    let count = (x1 - x0) as u64 * y_count;
-                    *cell = ((sum + 128 * count) / (256 * count)) as u8;
-                }
-            }
-        }
+        let luma = deskdive_raster::luma_grid(frame);
         Self {
             digest: xxhash_rust::xxh3::xxh3_64(luma.as_slice()),
             luma,

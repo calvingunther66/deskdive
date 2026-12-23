@@ -39,6 +39,8 @@ pub enum PanelAction {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct QuickPanel {
     pub settings: RuntimeSettings,
+    /// The coding agent on the other end, such as "Claude Code".
+    pub client: Option<String>,
     pub active_route: Option<String>,
     pub active_jobs: usize,
     pub permission_pending: bool,
@@ -68,22 +70,26 @@ impl QuickPanel {
         })
     }
 
-    fn route(&self) -> &str {
-        self.active_route
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| I18nCatalog::new(self.settings.locale).text(MsgKey::PanelRouteNone))
+    /// Whoever is driving: the connected agent, else DeskDive's own model.
+    fn route(&self) -> Option<&str> {
+        [&self.client, &self.active_route]
+            .into_iter()
+            .filter_map(|name| name.as_deref())
+            .find(|name| !name.trim().is_empty())
     }
 
-    fn jobs(&self) -> String {
-        I18nCatalog::new(self.settings.locale)
-            .text(MsgKey::PanelJobs)
-            .replace("{count}", &self.active_jobs.to_string())
+    fn jobs(&self) -> Option<String> {
+        (self.active_jobs > 0 || self.permission_pending).then(|| {
+            I18nCatalog::new(self.settings.locale)
+                .text(MsgKey::PanelJobs)
+                .replace("{count}", &self.active_jobs.to_string())
+        })
     }
 
     pub fn tray_tooltip(&self) -> String {
         let catalog = I18nCatalog::new(self.settings.locale);
-        let mut parts = vec![self.status_label(), self.route()];
+        let mut parts = vec![self.status_label()];
+        parts.extend(self.route());
         let rec;
         if self.recording.is_active() {
             rec = catalog
@@ -94,11 +100,8 @@ impl QuickPanel {
         if self.settings.muted {
             parts.push(catalog.text(MsgKey::StatusMicMuted));
         }
-        let jobs;
-        if self.active_jobs > 0 || self.permission_pending {
-            jobs = self.jobs();
-            parts.push(&jobs);
-        }
+        let jobs = self.jobs();
+        parts.extend(jobs.as_deref());
         parts.join(" · ")
     }
 
@@ -341,7 +344,7 @@ mod tests {
                 catalog.text(MsgKey::StatusListening),
                 catalog.text(MsgKey::StatusMicMuted),
                 "local / voice",
-                &model.jobs(),
+                &model.jobs().unwrap(),
             ] {
                 assert!(tooltip.contains(part));
             }
@@ -369,6 +372,25 @@ mod tests {
             );
         }
         assert!(view.hit_test(view.bounds.width as i32 - 42, 24).is_none());
+    }
+
+    #[test]
+    fn the_header_names_the_agent_and_drops_empty_facts() {
+        let mut model = QuickPanel::default();
+        assert_eq!((model.route(), model.jobs()), (None, None));
+        assert_eq!(model.tray_tooltip(), "Ready");
+        let mut fonts = font_system();
+        let mut height = |model: &QuickPanel| {
+            let view = render(model, Locale::En, PILL, SCREEN, 1., &mut fonts).unwrap();
+            view.bounds.height
+        };
+        let bare = height(&model);
+        model.active_route = Some("local / voice".into());
+        assert_eq!(model.route(), Some("local / voice"));
+        assert_eq!(height(&model), bare + 18);
+        model.client = Some("Claude Code".into());
+        model.active_jobs = 2;
+        assert_eq!(model.tray_tooltip(), "Ready · Claude Code · ACP 2");
     }
 
     #[test]

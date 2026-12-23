@@ -187,9 +187,25 @@ impl Work {
 
     pub async fn before(&mut self) -> Result<Observation, ControlError> {
         match &self.last {
+            Some(value) if value.frame.is_empty() => self.restore(value.clone()).await,
             Some(value) => Ok(value.clone()),
             None => self.capture(self.capture_request.clone()).await,
         }
+    }
+
+    // An idle session keeps an observation without its pixels. Coordinates stay
+    // bound to that observation, so its displays must not have changed.
+    async fn restore(&mut self, held: Observation) -> Result<Observation, ControlError> {
+        let fresh = self.capture_raw(self.capture_request.clone(), None).await?;
+        if fresh.bounds != held.bounds || fresh.monitors != held.monitors {
+            return Err(DesktopError::StaleObservation(held.observation_id).into());
+        }
+        let restored = Observation {
+            observation_id: held.observation_id,
+            ..fresh
+        };
+        self.last = Some(restored.clone());
+        Ok(restored)
     }
 
     // A failed refresh after an input cannot leave its original frame current.
@@ -597,6 +613,7 @@ impl Work {
         let started_at = Instant::now();
         let mut predicate = None;
         let mut resolved_window_id: Option<String> = None;
+        let mut launched: Option<String> = None;
         let mut grounded = false;
         let mut effect = String::new();
         let (receipt, target_roi) = match update {
@@ -644,6 +661,8 @@ impl Work {
                             };
                         if opened {
                             picked = None;
+                            let front = candidates.as_deref().and_then(<[_]>::first);
+                            native::settle_foreground(self, front, &target).await?;
                         }
                         if let Some(picked) = picked {
                             match picked {
@@ -745,7 +764,16 @@ impl Work {
                         (receipt, None)
                     }
                     name @ ("open_url" | "launch_app") => {
+                        let front = if cfg!(target_os = "macos") {
+                            native::front_window(self).await?
+                        } else {
+                            None
+                        };
                         self.wait(native::launch(name, &target)).await?;
+                        if cfg!(target_os = "macos") {
+                            native::settle_foreground(self, front.as_ref(), &target).await?;
+                            launched = (name == "launch_app").then(|| target.clone());
+                        }
                         let receipt = Receipt {
                             observation_id: id,
                             started_at,
@@ -844,6 +872,10 @@ impl Work {
         {
             Verdict::Confirmed {
                 reason: "Window focused".into(),
+            }
+        } else if launched.is_some_and(|app| native::focused(&check.after, &app)) {
+            Verdict::Confirmed {
+                reason: "Application in front".into(),
             }
         } else {
             match self.wait(self.verify.assess(self.ctx.clone(), check)).await {

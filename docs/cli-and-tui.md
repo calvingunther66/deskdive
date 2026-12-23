@@ -11,10 +11,12 @@ Run `deskdive ui` in any terminal (works locally and over SSH):
   2. Pick a model provider preset, select an auto-detected local ACP CLI tool, or skip for later.
   3. Choose execution mode (`Standard`, `Confirm all`, `Dry run`) and pacing.
 - **Four console views** (switch with `1`-`4` or `Tab`, exit with `q`):
-  - **`1 Live`**: Resident daemon status, `[s] Start daemon`, typed pause reason when paused, active route, execution defaults, local recording toggle (`v`), transient path-free still-export notices, and most recent run.
+  - **`1 Live`**: Resident daemon status, `[s] Start daemon`, typed pause reason when paused, who is acting, missing macOS permissions, active route, execution defaults, local recording toggle (`v`), transient path-free still-export notices, and most recent run.
   - **`2 Models`**: Manage named providers, assign the 5 roles (`Brain`, `Decide`, `Motor`, `Verify`, `Speech`), set credentials, and test reachability. When a shared provider omits a provider-level `model`, the detail pane displays `Model override`.
-  - **`3 Activity`**: Recent 7-day execution history (`u` opens usage and estimated cost).
+  - **`3 Activity`**: Recent 7-day execution history (`u` opens usage and estimated cost). Times are local; usage is counted per UTC day.
   - **`4 System`**: Persistent preferences (8 locales, desktop HUD style/anchor/skin, execution mode, pacing, recording settings), memory browser (`g`), diagnostics (`h`), and session reset (`x`).
+
+`Ctrl-A`, `Ctrl-E` and `Ctrl-H` edit a field, and a paste takes one line. `Ctrl-C` and a terminated session give the terminal back as it was. In an attached `deskdive run`, a failed typed command keeps the prompt open; pipes and `--prompt` still exit with an error.
 
 On narrow terminals (including 79 columns), the layout switches cleanly to a single-column view with compact tabs and printable ASCII fallbacks for Windows Console compatibility.
 
@@ -27,12 +29,12 @@ Every command accepts `--json` for scripting and agent callers, plus `--config <
 | Group | Commands | Purpose |
 | --- | --- | --- |
 | **Console & interactive** | `deskdive ui`<br>`deskdive run [--prompt TEXT] [--text-only] [--headless] [--dev]` | Open the terminal console or start a direct voice/text session. `--dev` writes redacted standalone model diagnostics to `stderr` only (incompatible with `--json` and attached sessions). |
-| **Daemon, session & recording** | `deskdive daemon start\|stop\|status\|run\|logs`<br>`deskdive session status\|pause\|resume\|stop\|reset`<br>`deskdive record start\|status\|stop` | Manage the single-writer background service, inspect or control the live session, or toggle default-off local screen recording. |
+| **Daemon, session & recording** | `deskdive daemon start\|stop\|status\|run\|logs\|enable\|disable`<br>`deskdive session status\|pause\|resume\|stop\|reset`<br>`deskdive record start\|status\|stop` | Manage the single-writer background service, inspect or control the live session, or toggle default-off local screen recording. `enable` and `disable` (macOS) control starting at login. The log is timestamped, and trimmed at 1 MB when the daemon starts. |
 | **Config & models** | `deskdive config show\|migrate`<br>`deskdive provider list\|add\|edit\|remove\|route\|test`<br>`deskdive credential list\|set\|remove` | Inspect/migrate `deskdive.toml`, wire named providers to roles, test reachability without leaking secrets, and store keys privately via stdin. |
-| **Host integration & MCP** | `deskdive connect <claude-code\|codex\|opencode\|cursor\|antigravity>`<br>`deskdive disconnect <host>`<br>`deskdive mcp [--headless\|--shared] [--print-config]` | Register/remove DeskDive cleanly in coding agent configs, or serve the 6 desktop tools over JSON-RPC stdio. |
+| **Host integration & MCP** | `deskdive connect <claude-code\|claude-desktop\|codex\|opencode\|cursor\|antigravity>`<br>`deskdive disconnect <host>`<br>`deskdive mcp [--headless\|--shared] [--print-config [--host HOST]]` | Register/remove DeskDive cleanly in coding agent configs, or serve the 6 desktop tools over JSON-RPC stdio. `connect` keeps comments and layout, and saves the previous file as `<file>.deskdive.bak`, which can hold the same keys as the original. `--print-config --host` prints the entry for one client. A client can send keys and text after its own action without a new screenshot; clicks need the current one. Blocked typing says why. |
 | **Local ACP uplinks** | `deskdive uplink list\|prompt\|cancel\|steer\|progress` | List auto-detected local ACP CLI agents, send jobs, steer active jobs, inspect cursor-based progress, or cancel running work. |
-| **Memory & diagnostics** | `deskdive memory list\|add\|forget\|edit\|reload`<br>`deskdive self-check`<br>`deskdive doctor [--all-routes] [--auth]` | Manage private persistent memory, test local capture/HUD/input monitoring, and check environment health. |
-| **Voice feed (macOS 26+)** | `deskdive listen [--wake PHRASE] [--window SECONDS] [--language TAG] [--microphone NAME] [--everything]` | Transcribe the microphone on the Mac and print one line per thing said to the agent. See [macos.md](macos.md#talking-to-a-coding-agent). |
+| **Memory & diagnostics** | `deskdive memory list\|add\|forget\|edit\|reload`<br>`deskdive self-check`<br>`deskdive doctor [--all-routes] [--auth]` | Manage private persistent memory, test local capture/HUD/input monitoring, and check environment health. `doctor` reports the running daemon's own permissions. |
+| **Voice feed (macOS 26+)** | `deskdive listen [--wake PHRASE] [--window SECONDS] [--language TAG] [--microphone NAME] [--everything] [--no-panel]` | Transcribe the microphone on the Mac and print one line per thing said to the agent. See [macos.md](macos.md#talking-to-a-coding-agent). |
 | **Records & benchmarks** | `deskdive usage [--days N]`<br>`deskdive history [--days N]`<br>`deskdive bench --output <DIR> [--gui]`<br>`deskdive register [--overwrite]` | Summarize token usage and cost, list recorded runs, benchmark capture/models, or register KWin Wayland desktop authorization. |
 
 > **Note**: Changing and persisting UI/pacing preferences (`locale`, `hud_style`, `hud_anchor`, `skin`, `execution_mode`, `pacing`) is currently done in `deskdive ui` (`4 System`) or by editing `deskdive.toml`. CLI flags apply per invocation.

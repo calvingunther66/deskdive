@@ -40,6 +40,9 @@ const CONTROL_HOLD: Duration = Duration::from_secs(10);
 /// An idle pill leaves the screen, so a resident daemon is not always in view.
 const READY_REST: Duration = Duration::from_secs(4);
 const STOPPED_REST: Duration = Duration::from_secs(2);
+/// Displays can lag behind their own change notification.
+const LAYOUT_RETRY: Duration = Duration::from_millis(250);
+const LAYOUT_RETRY_MAX: Duration = Duration::from_secs(1);
 /// A request to start again waits longer, because someone has to answer it.
 const REQUEST_REST: Duration = Duration::from_secs(30);
 
@@ -576,6 +579,11 @@ struct Hud<S> {
     step_ended: Option<Instant>,
     /// The pill has nothing to say and is off the screen until something happens.
     resting: bool,
+    /// Resting took the windows away, so they may fade back in.
+    rested: bool,
+    /// The displays changed while the pill rested.
+    stale_layout: bool,
+    layout_retry: Option<(Instant, Duration)>,
     quiet_since: Option<Instant>,
     options: HudOptions,
 }
@@ -640,6 +648,9 @@ impl<S: Surfaces> Hud<S> {
             control: Default::default(),
             step_ended: None,
             resting: false,
+            rested: false,
+            stale_layout: false,
+            layout_retry: None,
             quiet_since: None,
             options,
             shared,
@@ -966,7 +977,6 @@ impl<S: Surfaces> Hud<S> {
     fn wake(&mut self) -> ResultOf<()> {
         self.quiet_since = Some(Instant::now());
         if std::mem::take(&mut self.resting) && self.hidden == 0 {
-            self.deferred = true;
             self.restore()?;
         }
         Ok(())
@@ -1002,7 +1012,7 @@ impl<S: Surfaces> Hud<S> {
         if !self.resting && now.saturating_duration_since(since) >= delay {
             self.resting = true;
             self.set_focus(false)?;
-            self.set_mapped(false)?;
+            self.map(false, true)?;
         }
         Ok(())
     }
@@ -1022,6 +1032,12 @@ impl<S: Surfaces> Hud<S> {
     }
 
     fn set_mapped(&mut self, visible: bool) -> ResultOf<()> {
+        // A card that asks for a decision is never half transparent.
+        let fade = visible && self.rested && self.context.presentation == HudPresentation::None;
+        self.map(visible, fade)
+    }
+
+    fn map(&mut self, visible: bool, fade: bool) -> ResultOf<()> {
         if self.mapped != visible || self.pending_remap {
             // Either transition can leave just one surface visible.
             self.mapped = false;
@@ -1031,7 +1047,12 @@ impl<S: Surfaces> Hud<S> {
                 self.shared.notice_hidden.store(true, Ordering::Release);
                 self.windows.review_scroll_hit(None);
             }
-            self.windows.set_visible(visible)?;
+            if fade {
+                self.windows.fade_visible(visible)?;
+            } else {
+                self.windows.set_visible(visible)?;
+            }
+            self.rested = fade && !visible;
             self.mapped = visible;
             self.pending_remap = false;
         }
@@ -1056,6 +1077,9 @@ impl<S: Surfaces> Hud<S> {
             self.set_mapped(false)?;
             self.deferred |= self.chrome.drag_position().is_some();
             self.chrome.cancel_drag();
+        } else if self.hidden == 0 && self.rested {
+            // The windows may still be fading out.
+            self.windows.set_visible(false)?;
         }
         self.hidden += 1;
         Ok(())
@@ -1072,7 +1096,12 @@ impl<S: Surfaces> Hud<S> {
     /// Commit only what the user can see. Hidden or failed frames cannot
     /// move the input barrier or grant keyboard focus.
     fn acknowledge_layout(&mut self) -> ResultOf<()> {
-        if self.hidden != 0 || !self.mapped || self.pending_remap || self.deferred {
+        if self.hidden != 0
+            || !self.mapped
+            || self.pending_remap
+            || self.deferred
+            || self.layout_retry.is_some()
+        {
             return Ok(());
         }
         let next = self
@@ -1150,6 +1179,9 @@ impl<S: Surfaces> Hud<S> {
         self.hidden = self.hidden.saturating_sub(1);
         if self.hidden != 0 || self.scene.is_none() {
             return Ok(());
+        }
+        if self.stale_layout {
+            return self.follow_displays();
         }
         // Expire transient marks against the current clock while still
         // unmapped. Canvas::update repairs only the affected regions.
@@ -1337,20 +1369,28 @@ impl<S: Surfaces> Hud<S> {
             });
         if full {
             self.replay_visible = false;
-            let pixels = self.renderer.annotations(
-                &scene,
-                workspace,
-                &self.context.presentation,
-                layout.scale,
-            )?;
             // Split only the model's static marks, before any trusted or transient paint.
-            let (base, passive) = if share {
-                (render::raster(workspace)?, Some(pixels))
+            let (canvas, passive) = if share {
+                let marks = self.renderer.annotations(
+                    &scene,
+                    workspace,
+                    &self.context.presentation,
+                    layout.scale,
+                )?;
+                (Canvas::new(render::raster(workspace)?), Some(marks))
             } else {
-                (pixels, None)
+                let canvas = Canvas::annotated(
+                    &mut self.renderer,
+                    self.windows.sparse_canvas(),
+                    &scene,
+                    workspace,
+                    &self.context.presentation,
+                    layout.scale,
+                )?;
+                (canvas, None)
             };
             self.passive = passive;
-            self.canvas = Some(Canvas::new(base));
+            self.canvas = Some(canvas);
             self.canvas_presentation = self.context.presentation.clone();
         }
         if authoritative {
@@ -1374,6 +1414,8 @@ impl<S: Surfaces> Hud<S> {
         // Clear this flag only once the entire presentation has succeeded.
         self.deferred = true;
         self.resting = false;
+        self.stale_layout = false;
+        self.layout_retry = None;
         self.quiet_since = Some(now);
         if self.hidden == 0 {
             self.pending_remap |= !self.mapped;
@@ -1383,6 +1425,24 @@ impl<S: Surfaces> Hud<S> {
             self.acknowledge_layout()?;
         }
         Ok(())
+    }
+
+    /// Lay out again for the current displays. A failure keeps the old frame,
+    /// accepts nothing on it but Stop, and tries again.
+    fn follow_displays(&mut self) -> ResultOf<()> {
+        let waited = self.layout_retry.map(|(_, delay)| delay);
+        self.stale_layout = false;
+        let result = self.present(self.scene.clone().unwrap(), false);
+        if result.is_err() {
+            self.retry_layout(waited);
+        }
+        result
+    }
+
+    fn retry_layout(&mut self, waited: Option<Duration>) {
+        let delay = waited.map_or(LAYOUT_RETRY, |delay| (delay * 2).min(LAYOUT_RETRY_MAX));
+        self.pill_presented_instant = None;
+        self.layout_retry = Some((Instant::now() + delay, delay));
     }
 
     fn retire_cues(&mut self) -> bool {
@@ -1421,12 +1481,14 @@ impl<S: Surfaces> Hud<S> {
         // Remove the pinned pixels from the retained base before uploading again.
         let clear_preview = self.retired && self.canvas_presentation != HudPresentation::None;
         if clear_preview {
-            self.canvas = Some(Canvas::new(self.renderer.annotations(
+            self.canvas = Some(Canvas::annotated(
+                &mut self.renderer,
+                self.windows.sparse_canvas(),
                 scene,
                 self.workspace,
                 &HudPresentation::None,
                 layout.scale,
-            )?));
+            )?);
             self.canvas_presentation = HudPresentation::None;
         }
         let full = full || clear_preview || (self.retired && self.passive.is_some());
@@ -1453,6 +1515,10 @@ impl<S: Surfaces> Hud<S> {
                     .map_err(|e| OverlayError::Backend(e.to_string()))?,
             );
         }
+        // The agent's own pointer already marks a bare point.
+        if self.renderer.glass {
+            cues.target.take_if(|(target, _)| target.bounds.is_none());
+        }
         self.fading = !cues.trail.is_empty();
         if let Some(replay) = &self.replay
             && (!self.transient || !replay.paint(now, &mut cues))
@@ -1462,17 +1528,22 @@ impl<S: Surfaces> Hud<S> {
         let transition = self.replay_visible != self.replay.is_some();
         if transition {
             self.replay_visible = self.replay.is_some();
-            let base = if self.replay_visible || self.passive.is_some() {
-                Pixmap::new(self.workspace.width, self.workspace.height).unwrap()
-            } else {
-                self.renderer.annotations(
+            let sparse = self.windows.sparse_canvas();
+            let Rect { width, height, .. } = self.workspace;
+            self.canvas = Some(if !self.replay_visible && self.passive.is_none() {
+                Canvas::annotated(
+                    &mut self.renderer,
+                    sparse,
                     scene,
                     self.workspace,
                     &self.canvas_presentation,
                     layout.scale,
                 )?
-            };
-            self.canvas = Some(Canvas::new(base));
+            } else if sparse {
+                Canvas::blank(width, height)
+            } else {
+                Canvas::new(Pixmap::new(width, height).unwrap())
+            });
         }
         let full = full || transition;
         let passive = self
@@ -1549,12 +1620,23 @@ impl<S: Surfaces> Hud<S> {
                 PillState::Listening => &self.animation.partial,
                 _ => "",
             };
+            // Steps settle to Ready at once. Like the border, the face waits
+            // for the next one instead of flashing between them.
+            let face = if *state == PillState::Ready
+                && self.control.0 == ControlCue::Active
+                && !self.retired
+            {
+                &PillState::Running
+            } else {
+                state
+            };
             self.pill = Some(
                 self.renderer
-                    .pill(state, layout, text, self.animation.phase())?,
+                    .pill(face, layout, text, self.animation.phase())?,
             );
         }
         let canvas = self.canvas.as_mut().unwrap();
+        let drawn = canvas.pixels.is_some();
         let damage = canvas.update(
             &mut self.renderer,
             cues,
@@ -1562,6 +1644,8 @@ impl<S: Surfaces> Hud<S> {
             layout,
             &self.chrome,
         );
+        // A canvas that has become blank goes away as a whole.
+        let full = full || (drawn && canvas.pixels.is_none());
         let pill = self.pill.as_ref().unwrap();
         let panel_dirty = self.last_panel_gen != Some(self.chrome.panel_gen);
         if full || repaint || panel_dirty || !damage.is_empty() {
@@ -1593,7 +1677,10 @@ impl<S: Surfaces> Hud<S> {
             });
             if let Err(error) = self.windows.draw_with_annotations(
                 DrawUpdate {
-                    canvas: (full || !damage.is_empty()).then_some(&canvas.pixels),
+                    canvas: canvas
+                        .pixels
+                        .as_ref()
+                        .filter(|_| full || !damage.is_empty()),
                     damage: (!full).then_some(&damage),
                     workspace: self.workspace,
                     pill_bounds: layout.bounds,
@@ -1785,6 +1872,10 @@ impl<S: Surfaces> Hud<S> {
             return Ok(());
         }
         let cue = match self.scene.as_ref().map(|scene| &scene.pill) {
+            // A card has the person's attention, and needs their pointer.
+            _ if matches!(self.context.presentation, HudPresentation::Trusted(_)) => {
+                ControlCue::Off
+            }
             Some(PillState::Running) if !self.retired => {
                 self.step_ended = None;
                 ControlCue::Active
@@ -1818,7 +1909,9 @@ impl<S: Surfaces> Hud<S> {
     fn poll(&mut self) -> ResultOf<()> {
         let inputs = self.windows.poll()?;
         let retired = self.retire_cues();
+        let bright = self.control.0 == ControlCue::Active;
         self.sync_control(Instant::now())?;
+        let dimmed = bright != (self.control.0 == ControlCue::Active);
         self.sync_rest(Instant::now())?;
         let Some(scene) = &self.scene else {
             return Ok(());
@@ -1826,7 +1919,7 @@ impl<S: Surfaces> Hud<S> {
         let state = scene.pill.clone();
         let now = Instant::now();
         let countdown = state.countdown(now);
-        let mut repaint = retired || self.countdown != countdown;
+        let mut repaint = retired || dimmed || self.countdown != countdown;
         if let PillState::Reviewing(prompt) = &state
             && now >= prompt.deadline
             && self.expired_presentation != Some(prompt.presentation_id)
@@ -2045,10 +2138,16 @@ impl<S: Surfaces> Hud<S> {
             prior.drained = true;
         }
         self.prior_stops.retain(|p| !p.drained || now < p.expires);
-        if redraw {
-            return self.present(self.scene.clone().unwrap(), false);
+        if self.resting {
+            // Changing Spaces must not bring an idle pill back.
+            self.stale_layout |= redraw || self.layout_retry.take().is_some();
+        } else if redraw || self.layout_retry.is_some_and(|(at, _)| now >= at) {
+            if let Err(error) = self.follow_displays() {
+                tracing::warn!(%error, "HUD layout failed. Trying again.");
+            }
+            return Ok(());
         }
-        if self.hidden != 0 || self.resting {
+        if self.hidden != 0 || self.resting || self.layout_retry.is_some() {
             self.deferred |= repaint;
             return Ok(());
         }
@@ -2111,6 +2210,7 @@ impl<S: Surfaces> Hud<S> {
         for at in self
             .confirm_armed_at
             .into_iter()
+            .chain(self.layout_retry.map(|(at, _)| at))
             .chain(self.prior_stops.iter().map(|p| p.expires))
         {
             if at > now {
@@ -2126,7 +2226,7 @@ impl<S: Surfaces> Hud<S> {
                     - Duration::from_secs(left.saturating_sub(Duration::from_nanos(1)).as_secs()),
             );
         }
-        if self.hidden == 0 && !self.resting {
+        if self.hidden == 0 && !self.resting && self.layout_retry.is_none() {
             if self.pending_remap || self.deferred {
                 until(now + FRAME);
             }
@@ -2196,7 +2296,12 @@ impl<S: Surfaces> Hud<S> {
             || self.deferred
             || (self.pending_remap && self.animation.active())
         {
-            self.paint(now, repaint || self.deferred, self.deferred)?;
+            if let Err(error) = self.paint(now, repaint || self.deferred, self.deferred) {
+                tracing::warn!(%error, "HUD paint failed. Trying again.");
+                self.deferred = true;
+                self.retry_layout(None);
+                return Ok(());
+            }
             self.deferred = false;
             self.countdown = countdown;
         }

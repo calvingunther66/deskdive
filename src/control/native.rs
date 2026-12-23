@@ -6,6 +6,7 @@ use tokio::process::Command;
 use url::Url;
 
 use super::*;
+use crate::desktop::FocusCandidate;
 
 pub(super) fn focused(observation: &Observation, target: &str) -> bool {
     let target = target.trim();
@@ -118,6 +119,48 @@ pub(super) async fn reconcile_foreground(
             activated = true;
         }
     }
+}
+
+/// The front window. Only macOS lists windows front to back.
+pub(super) async fn front_window(
+    work: &work::Work,
+) -> Result<Option<FocusCandidate>, ControlError> {
+    match work.wait(work.desktop.list_windows()).await {
+        Ok(windows) => Ok(windows.and_then(|list| list.into_iter().next())),
+        // Settling is a courtesy. The step has its own verification.
+        Err(ControlError::Desktop(_)) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// `open` returns before the application comes to the front. Give it a moment,
+/// so that the next capture does not show the window it replaces.
+pub(super) async fn settle_foreground(
+    work: &work::Work,
+    before: Option<&FocusCandidate>,
+    target: &str,
+) -> Result<(), ControlError> {
+    let deadline = Instant::now() + Duration::from_millis(1500);
+    while Instant::now() < deadline {
+        let front = front_window(work).await?;
+        if front.is_some_and(|front| arrived(before, &front, target)) {
+            break;
+        }
+        work.wait(async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            Ok::<_, DesktopError>(())
+        })
+        .await?;
+    }
+    Ok(())
+}
+
+fn arrived(before: Option<&FocusCandidate>, front: &FocusCandidate, target: &str) -> bool {
+    let name = target.trim().trim_end_matches(".app").to_lowercase();
+    let named = |text: &str| text.trim().to_lowercase() == name;
+    front.app.as_deref().is_some_and(named)
+        || named(&front.title)
+        || before.is_none_or(|before| before.id != front.id || before.title != front.title)
 }
 
 pub(super) async fn launch(intent: &str, target: &str) -> Result<(), ControlError> {
@@ -248,6 +291,31 @@ mod tests {
             active_window: window,
             pointer: None,
         }
+    }
+
+    #[test]
+    fn a_launch_settles_on_its_name_or_on_any_new_front_window() {
+        let window = |id: &str, title: &str, app: &str| FocusCandidate {
+            id: id.into(),
+            title: title.into(),
+            app: Some(app.into()),
+            class: None,
+        };
+        let before = window("1", "Draft", "Editor");
+        let settled = |front: &FocusCandidate, target| arrived(Some(&before), front, target);
+        assert!(!settled(&before, "Safari"));
+        assert!(settled(&before, "editor.app"));
+        assert!(settled(&window("2", "", "Safari"), "Safari"));
+        // An application can run under another name, and a page changes the title.
+        assert!(settled(
+            &window("2", "main.rs", "Code"),
+            "Visual Studio Code"
+        ));
+        assert!(settled(
+            &window("1", "Example", "Editor"),
+            "https://example.org"
+        ));
+        assert!(arrived(None, &before, "Safari"));
     }
 
     #[cfg(target_os = "linux")]

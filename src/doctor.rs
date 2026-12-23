@@ -238,6 +238,68 @@ async fn worker(report: &mut Report, name: &str, minor: u8, modules: &str) {
 const DISPLAY_FIX: &str = "xvfb-run -a deskdive doctor";
 #[cfg(not(target_os = "linux"))]
 const DISPLAY_FIX: &str = "deskdive run --headless --text-only";
+#[cfg(target_os = "macos")]
+const SCREEN_FIX: &str = "open 'x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_ScreenCapture'";
+#[cfg(target_os = "macos")]
+const INPUT_FIX: &str = "open 'x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_Accessibility'";
+#[cfg(not(target_os = "macos"))]
+const INPUT_FIX: &str = DISPLAY_FIX;
+
+/// macOS allows each program separately, so ask the daemon what it may do
+/// instead of testing this terminal. False if no daemon can say.
+#[cfg(target_os = "macos")]
+async fn daemon(report: &mut Report) -> bool {
+    use deskdive::daemon::{DaemonIpc, IpcResponse, LocalIpcClient};
+    let status = match LocalIpcClient::connect_default().status().await {
+        Ok(IpcResponse::Status(status)) => status,
+        Err(e)
+            if !matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            report.check(
+                "Daemon",
+                false,
+                format!("does not answer: {e}"),
+                "deskdive daemon logs",
+            );
+            return false;
+        }
+        _ => {
+            report.check(
+                "Daemon",
+                true,
+                "not running. The checks below are for the app that runs this command",
+                "",
+            );
+            return false;
+        }
+    };
+    let pid = status.instance.as_ref().map_or(0, |i| i.pid);
+    let Some((build, access)) = status.process.and_then(|p| Some((p.build, p.access?))) else {
+        report.check(
+            "Daemon",
+            false,
+            format!("PID {pid} runs an older build that cannot report its permissions"),
+            "deskdive daemon stop && deskdive daemon start",
+        );
+        return false;
+    };
+    report.check("Daemon", true, format!("PID {pid}, build {build}"), "");
+    for (setting, allowed, fix) in [
+        ("Screen Recording", access.screen_recording, SCREEN_FIX),
+        ("Accessibility", access.accessibility, INPUT_FIX),
+    ] {
+        let detail = if allowed {
+            DoctorDetailAvailable
+        } else {
+            DoctorDetailMissing
+        };
+        report.check(format!("Daemon {setting}"), allowed, detail, fix);
+    }
+    true
+}
 
 #[cfg(target_os = "linux")]
 fn extensions(report: &mut Report) {
@@ -529,7 +591,7 @@ async fn display(
         } else {
             DoctorDetailUnavailable
         },
-        DISPLAY_FIX,
+        INPUT_FIX,
     );
     report.check(
         DoctorCheckInputInjection,
@@ -546,7 +608,7 @@ async fn display(
         if xwayland {
             "deskdive doctor --session wayland (or sign in on Xorg)"
         } else {
-            DISPLAY_FIX
+            INPUT_FIX
         },
     );
     let obs = desktop.observe(request.clone()).await?;
@@ -635,7 +697,8 @@ fn key_fix(key: &str) -> String {
             "$env:{key} = [System.Net.NetworkCredential]::new('', (Read-Host '{key}' -AsSecureString)).Password"
         )
     } else {
-        format!("read -rs -p '{key} ' {key} && export {key}")
+        // `read -p` means something else in zsh.
+        format!("printf '{key} '; read -rs {key} && export {key}")
     }
 }
 
@@ -816,7 +879,13 @@ pub(crate) async fn models(
 fn desktop_error_fix(message: &str) -> &'static str {
     if message.contains("GNOME XWayland") || message.contains("--session wayland") {
         "deskdive doctor --session wayland (or sign in on Xorg with --session x11)"
+    } else if cfg!(target_os = "macos") && message.contains("Accessibility") {
+        INPUT_FIX
     } else {
+        #[cfg(target_os = "macos")]
+        if message.contains("Screen Recording") {
+            return SCREEN_FIX;
+        }
         DISPLAY_FIX
     }
 }
@@ -835,7 +904,11 @@ pub async fn run_with_options(
         monitor_id: config.control.monitor_id.clone(),
         ..Default::default()
     };
-    if let Err(e) = display(&mut report, hud, request).await {
+    #[cfg(target_os = "macos")]
+    let checked = daemon(&mut report).await;
+    #[cfg(not(target_os = "macos"))]
+    let checked = false;
+    if !checked && let Err(e) = display(&mut report, hud, request).await {
         let message = e.to_string();
         let fix = desktop_error_fix(&message);
         report.check(DoctorCheckDesktop, false, message, fix);
@@ -927,6 +1000,27 @@ mod tests {
             worker_python(directory, false),
             Path::new("engine/dexter/.venv/bin/python")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_key_hint_reads_a_secret_in_bash_and_zsh() {
+        use std::{io::Write, process::*};
+        let hint = super::key_fix("DD_TEST_KEY");
+        for shell in ["bash", "zsh"] {
+            let Ok(mut child) = Command::new(shell)
+                .args(["-c", &format!("{hint}; printf %s \"[$DD_TEST_KEY]\"")])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+            else {
+                continue;
+            };
+            child.stdin.take().unwrap().write_all(b"secret\n").unwrap();
+            let output = child.wait_with_output().unwrap();
+            let text = String::from_utf8_lossy(&output.stdout);
+            assert!(text.ends_with("[secret]"), "{shell}: {text}");
+        }
     }
 
     #[tokio::test]

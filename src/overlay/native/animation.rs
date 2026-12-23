@@ -384,9 +384,11 @@ fn shadow(
 
 /// Restore the previous patches from the immutable annotation layer before
 /// painting any new marks. A distant jump never dirties the gap between them.
+/// A blank canvas holds no pixels until something is drawn on it.
 pub(super) struct Canvas {
-    base: Pixmap,
-    pub pixels: Pixmap,
+    size: (u32, u32),
+    base: Option<Pixmap>,
+    pub pixels: Option<Pixmap>,
     previous: Vec<Rect>,
     cues: Cues,
     geometry: Option<(Rect, Rect, f32)>,
@@ -397,14 +399,49 @@ pub(super) struct Canvas {
 impl Canvas {
     pub(super) fn new(base: Pixmap) -> Self {
         Self {
-            pixels: base.clone(),
-            base,
+            pixels: Some(base.clone()),
+            base: Some(base),
+            ..Self::blank(0, 0)
+        }
+    }
+
+    pub(super) fn blank(width: u32, height: u32) -> Self {
+        Self {
+            size: (width, height),
+            base: None,
+            pixels: None,
             previous: Vec::new(),
             cues: Cues::default(),
             geometry: None,
             shadows: [None, None],
             clean: vec![],
         }
+    }
+
+    /// The model's static marks. Surfaces that allow it get no pixels when
+    /// there are none, because a transparent desktop still costs its full size.
+    pub(super) fn annotated(
+        renderer: &mut Renderer,
+        sparse: bool,
+        scene: &Scene,
+        workspace: Rect,
+        presentation: &HudPresentation,
+        scale: f32,
+    ) -> ResultOf<Self> {
+        let marked = match presentation {
+            HudPresentation::None => !scene.shapes.is_empty(),
+            HudPresentation::DryRun(steps) => !steps.is_empty(),
+            HudPresentation::Trusted(TrustedPresentation::DesktopReview { preview, .. }) => {
+                preview.is_some()
+            }
+            HudPresentation::Trusted(_) => false,
+        };
+        if sparse && !marked {
+            return Ok(Self::blank(workspace.width, workspace.height));
+        }
+        renderer
+            .annotations(scene, workspace, presentation, scale)
+            .map(Self::new)
     }
 
     pub(super) fn update(
@@ -436,13 +473,15 @@ impl Canvas {
             return vec![];
         }
         let mut damage = std::mem::take(&mut self.previous);
-        if self.shadows != shadows {
+        if self.shadows != shadows
+            && let Some(base) = &mut self.base
+        {
             for (rect, patch) in self.clean.drain(..).rev() {
                 let style = tiny_skia::PixmapPaint {
                     blend_mode: tiny_skia::BlendMode::Source,
                     ..Default::default()
                 };
-                self.base.draw_pixmap(
+                base.draw_pixmap(
                     rect.x,
                     rect.y,
                     patch.as_ref(),
@@ -453,24 +492,35 @@ impl Canvas {
                 damage.push(rect);
             }
             for (bounds, radius) in shadows.into_iter().flatten() {
-                if let Some((rect, patch)) =
-                    shadow(&mut self.base, bounds, radius, layout.scale, workspace)
-                {
+                if let Some((rect, patch)) = shadow(base, bounds, radius, layout.scale, workspace) {
                     damage.push(rect);
                     self.clean.push((rect, patch));
                 }
             }
             self.shadows = shadows;
         }
-        let stride = self.base.width() as usize;
-        for r in &damage {
-            for y in r.y as usize..r.y as usize + r.height as usize {
-                let start = y * stride + r.x as usize;
-                let range = start..start + r.width as usize;
-                self.pixels.pixels_mut()[range.clone()].copy_from_slice(&self.base.pixels()[range]);
+        if self.base.is_none() {
+            if cues == Cues::default() {
+                self.pixels = None;
+            } else if self.pixels.is_none() {
+                self.pixels = Pixmap::new(self.size.0, self.size.1);
             }
         }
-        self.previous = renderer.cues(&mut self.pixels, &cues, workspace, layout);
+        if let Some(pixels) = &mut self.pixels {
+            let stride = pixels.width() as usize;
+            for r in &damage {
+                for y in r.y as usize..r.y as usize + r.height as usize {
+                    let start = y * stride + r.x as usize;
+                    let range = start..start + r.width as usize;
+                    let row = &mut pixels.pixels_mut()[range.clone()];
+                    match &self.base {
+                        Some(base) => row.copy_from_slice(&base.pixels()[range]),
+                        None => row.fill(tiny_skia::PremultipliedColorU8::TRANSPARENT),
+                    }
+                }
+            }
+            self.previous = renderer.cues(pixels, &cues, workspace, layout);
+        }
         for r in &self.previous {
             if !damage.contains(r) {
                 damage.push(*r);

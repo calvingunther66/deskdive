@@ -210,6 +210,7 @@ msg_keys! {
     PanelMicUnmute,
     PanelTrayOnly,
     PanelShowHud,
+    PanelHideHud,
     PanelRouteNone,
     PanelJobs,
     PanelReplayBusy,
@@ -244,8 +245,6 @@ msg_keys! {
     ReviewRightButton,
     ReviewMiddleButton,
     ReviewDisplay,
-    ReviewPoint,
-    ReviewVector,
     ReviewEffect,
     ReviewClickHint,
     ReviewUplink,
@@ -304,6 +303,21 @@ msg_keys! {
     LiveActiveRoute,
     LiveLastRun,
     LiveStale,
+    LiveNeedsAccess,
+    LiveControl,
+    OwnerNone,
+    OwnerVoice,
+    OwnerCli,
+    OwnerTui,
+    OwnerMcp,
+    OwnerUplink,
+    TuiPasteRejected,
+    CliConnected,
+    CliAlreadyConnected,
+    CliDisconnected,
+    CliAlreadyDisconnected,
+    CliReopenClaude,
+    CliNoHistory,
     LiveUplinkIdle,
     SetupCustom,
     SetupDetectedAcp,
@@ -556,6 +570,8 @@ msg_keys! {
     BrainUnavailable,
     DoctorCheckRemoteDesktop,
     DoctorDetailDeviceTypes,
+    TrayAllowScreen,
+    TrayAllowAccess,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -616,9 +632,9 @@ mod tests {
     }
 
     #[test]
-    fn all_420_keys_have_clean_translations_and_ascii_fallbacks() {
+    fn all_keys_have_clean_translations_and_ascii_fallbacks() {
         assert_eq!(Locale::ALL.len(), 8);
-        assert_eq!(MsgKey::ALL.len(), 420);
+        assert_eq!(MsgKey::ALL.len(), 436);
         for &key in MsgKey::ALL {
             let expected_slots = slots(I18nCatalog::new(Locale::En).text(key));
             for locale in Locale::ALL {

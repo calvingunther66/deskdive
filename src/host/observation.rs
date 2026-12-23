@@ -82,6 +82,21 @@ impl HostObservation {
     }
 }
 
+/// Fit a frame inside `max`, or None when it already fits.
+pub(super) fn shrink(frame: &RgbaImage, (w, h): (u32, u32)) -> Option<RgbaImage> {
+    let (width, height) = frame.dimensions();
+    if width <= w && height <= h {
+        return None;
+    }
+    let scale = (f64::from(w) / f64::from(width)).min(f64::from(h) / f64::from(height));
+    let scaled = |n| (f64::from(n) * scale).round().max(1.0) as u32;
+    Some(deskdive_raster::resize_rgba(
+        frame,
+        scaled(width),
+        scaled(height),
+    ))
+}
+
 // Source bounds are virtual pixels. Some capture backends return a smaller
 // raster, so project the two edges separately and include partial pixels.
 pub(super) fn crop(

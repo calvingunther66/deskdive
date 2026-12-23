@@ -4,7 +4,10 @@ pub mod acp;
 pub mod ipc;
 pub mod lifecycle;
 pub mod local_stream;
+#[cfg(target_os = "macos")]
+pub mod login;
 pub mod server;
+pub mod shared;
 pub mod uplink;
 pub mod watch;
 
@@ -14,10 +17,12 @@ pub use ipc::{
     DaemonIpc, IpcRequest, IpcResponse, LocalIpcClient, default_ipc_endpoint, spawn_ipc_server,
 };
 pub use lifecycle::{
-    DaemonStatus, InstanceMetadata, RuntimeSettings, RuntimeSettingsPatch, SteerDelivery,
-    SteerReceipt, UplinkInfo, UplinkProgressEntry, UplinkProgressPage,
+    DaemonStatus, InstanceMetadata, ProcessInfo, RuntimeSettings, RuntimeSettingsPatch,
+    SteerDelivery, SteerReceipt, SystemAccess, UplinkInfo, UplinkProgressEntry, UplinkProgressPage,
+    executable_build,
 };
 pub use server::DaemonServer;
+pub use shared::SharedDaemon;
 pub use uplink::{
     AgentPermissionDecision, AgentPermissionRequest, JobRef, PromptReceipt, UplinkAdaptor,
     UplinkCapabilities, UplinkEvent,

@@ -35,6 +35,8 @@ struct TestSurfaces {
     dpi: Option<u32>,
     server_time: Option<u32>,
     fail_draw: bool,
+    fail_workspace: bool,
+    sparse: bool,
     fail_presentation_time: bool,
     fail_focus: bool,
     focus_calls: usize,
@@ -100,6 +102,9 @@ impl Surfaces for TestSurfaces {
     fn supports_transient_canvas(&self) -> bool {
         self.transient
     }
+    fn sparse_canvas(&self) -> bool {
+        self.sparse
+    }
     fn pointer_position(&self) -> ResultOf<Option<(i32, i32)>> {
         Ok(self.pointer)
     }
@@ -117,6 +122,9 @@ impl Surfaces for TestSurfaces {
             return Err(OverlayError::Backend("one-shot draw error".into()));
         }
         self.uploads += 1;
+        if self.sparse && update.canvas.is_none() && update.damage.is_none() {
+            self.canvas = None;
+        }
         self.damage = update.damage.unwrap_or_default().to_vec();
         self.draw(
             update.canvas,
@@ -129,6 +137,9 @@ impl Surfaces for TestSurfaces {
         Ok(self.excluded)
     }
     fn workspace(&self) -> ResultOf<Rect> {
+        if self.fail_workspace {
+            return Err(OverlayError::Backend("display without a screen".into()));
+        }
         Ok(SCREEN)
     }
     fn draw(&mut self, canvas: Option<&Pixmap>, pill: &Pixmap, _: Rect, b: Rect) -> ResultOf<()> {
@@ -272,6 +283,112 @@ fn quiet_pill_leaves_the_screen_until_something_happens() {
         hud.sync_rest(Instant::now()).unwrap();
         assert!(hud.windows.visible && hud.quiet_since.is_none());
     }
+}
+
+#[test]
+fn a_resting_pill_follows_the_displays_only_once_it_wakes() {
+    let mut hud = Hud::new(
+        TestSurfaces {
+            control: Some(Default::default()),
+            ..Default::default()
+        },
+        Events::default(),
+    );
+    let rest = |hud: &mut Hud<TestSurfaces>| {
+        let since = *hud.quiet_since.get_or_insert_with(Instant::now);
+        hud.sync_rest(since + READY_REST).unwrap();
+        assert!(hud.resting && !hud.windows.visible);
+    };
+    hud.present(scene(PillState::Ready), true).unwrap();
+    rest(&mut hud);
+    let uploads = hud.windows.uploads;
+    hud.wake().unwrap();
+    assert!(hud.windows.visible);
+    assert_eq!(hud.windows.uploads, uploads);
+
+    rest(&mut hud);
+    redraw(&mut hud, 144);
+    assert!(hud.resting && !hud.windows.visible);
+    assert_eq!(hud.windows.uploads, uploads);
+    hud.wake().unwrap();
+    assert!(hud.windows.visible);
+    assert_eq!(hud.layout.as_ref().unwrap().scale, 1.5);
+}
+
+#[test]
+fn quick_steps_keep_the_running_face_until_the_border_dims() {
+    let mut hud = Hud::new(
+        TestSurfaces {
+            control: Some(Default::default()),
+            ..Default::default()
+        },
+        Events::default(),
+    );
+    hud.present(scene(PillState::Ready), true).unwrap();
+    let ready = hud.pill.clone().unwrap();
+    hud.present(scene(PillState::Running), true).unwrap();
+    let running = hud.pill.clone().unwrap();
+    assert!(ready.data() != running.data());
+    hud.present(scene(PillState::Ready), true).unwrap();
+    assert!(hud.pill.as_ref().unwrap().data() == running.data());
+    hud.step_ended = Some(Instant::now() - CONTROL_BRIGHT);
+    hud.poll().unwrap();
+    assert_eq!(hud.control.0, ControlCue::Held);
+    assert!(hud.pill.as_ref().unwrap().data() == ready.data());
+}
+
+#[test]
+fn a_trusted_card_gives_the_pointer_back() {
+    let mut hud = Hud::new(
+        TestSurfaces {
+            control: Some(Default::default()),
+            ..Default::default()
+        },
+        Events::default(),
+    );
+    hud.present(scene(PillState::Running), true).unwrap();
+    assert_eq!(hud.control.0, ControlCue::Active);
+    let prompt = ReviewPrompt {
+        review_id: 1,
+        presentation_id: 1,
+        details: ReviewDetails::from_summary("Click"),
+        deadline: Instant::now() + Duration::from_secs(10),
+    };
+    hud.context.presentation = HudPresentation::Trusted(TrustedPresentation::DesktopReview {
+        prompt,
+        preview: None,
+    });
+    hud.sync_control(Instant::now()).unwrap();
+    assert_eq!(hud.windows.control, Some((ControlCue::Off, true)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_blank_canvas_holds_no_pixels() {
+    let mut hud = live_hud();
+    hud.windows.sparse = true;
+    show(&mut hud, PillState::Running);
+    assert!(hud.windows.canvas.is_none());
+    assert!(hud.canvas.as_ref().unwrap().pixels.is_none());
+
+    feedback(&hud, 7, 1, HudCueKind::Shortcut("Ctrl+A".into()));
+    tokio::time::advance(FRAME).await;
+    hud.poll().unwrap();
+    assert!(has_marks(hud.windows.canvas.as_ref().unwrap()));
+    show(&mut hud, PillState::Paused);
+    assert!(hud.windows.canvas.is_none());
+    assert!(hud.canvas.as_ref().unwrap().pixels.is_none());
+
+    let mut marked = scene(PillState::Running);
+    marked.shapes.push(OverlayShape::Box {
+        bounds: Rect {
+            x: -251,
+            y: 150,
+            width: 70,
+            height: 100,
+        },
+    });
+    hud.present(marked, true).unwrap();
+    assert!(has_marks(hud.windows.canvas.as_ref().unwrap()));
 }
 
 #[test]
@@ -1668,7 +1785,7 @@ fn wayland_ready_pill_drag_snaps_once_and_stop_tracks_the_visible_pill() {
     );
     assert!(actions.next().now_or_never().is_none());
     let dock = hud.windows.pill_bounds.unwrap();
-    assert_eq!((dock.x + dock.width as i32, dock.y), (1280, 338));
+    assert_eq!((dock.x + dock.width as i32, dock.y), (1268, 338));
     press_stop(&mut hud);
     assert!(events.next().now_or_never().is_none());
 }
@@ -1760,12 +1877,12 @@ fn pill_tracks_the_pointer_and_snaps_to_six_usable_area_anchors() {
     assert_eq!(initial.y, -202);
 
     for (x, y, anchor, left, top) in [
-        (i32::MIN, i32::MIN, TopLeft, host.x, -202),
-        (i32::MAX, -200, TopRight, right, -202),
-        (-771, 50, MiddleLeft, host.x, 28),
-        (-770, 50, MiddleRight, right, 28),
-        (-1300, 500, BottomLeft, host.x, bottom),
-        (i32::MAX, i32::MAX, BottomRight, right, bottom),
+        (i32::MIN, i32::MIN, TopLeft, host.x + 12, -202),
+        (i32::MAX, -200, TopRight, right - 12, -202),
+        (-771, 50, MiddleLeft, host.x + 12, 28),
+        (-770, 50, MiddleRight, right - 12, 28),
+        (-1300, 500, BottomLeft, host.x + 12, bottom - 12),
+        (i32::MAX, i32::MAX, BottomRight, right - 12, bottom - 12),
     ] {
         let b = hud.windows.pill_bounds.unwrap();
         hud.windows.inputs = vec![UiInput::Press(b.x + 44, b.y + 22), UiInput::Motion(x, y)];
@@ -2539,13 +2656,37 @@ fn failed_redock_keeps_the_visible_stop_active() {
     hud.windows.dpi = Some(144);
     hud.windows.fail_draw = true;
     hud.windows.inputs.push(UiInput::Redraw);
-    assert!(hud.poll().is_err());
+    hud.poll().unwrap();
+    assert!(hud.layout_retry.is_some());
     hud.windows.inputs.push(stop);
     hud.poll().unwrap();
     assert_eq!(
         events.next().now_or_never().unwrap().unwrap().unwrap(),
         OverlayEvent::StopClicked
     );
+}
+
+#[test]
+fn displays_that_lag_their_notification_are_retried_with_backoff() {
+    let mut hud = live_on(1920, 96);
+    show(&mut hud, PillState::Running);
+    hud.windows.fail_workspace = true;
+    hud.windows.inputs.push(UiInput::Redraw);
+    hud.poll().unwrap();
+    assert!(hud.windows.visible && hud.pill_presented_instant.is_none());
+    for expected in [LAYOUT_RETRY * 2, LAYOUT_RETRY_MAX, LAYOUT_RETRY_MAX] {
+        let (at, _) = hud.layout_retry.unwrap();
+        assert!(hud.wait_duration(at - LAYOUT_RETRY).unwrap() <= LAYOUT_RETRY);
+        hud.layout_retry.as_mut().unwrap().0 = Instant::now();
+        hud.poll().unwrap();
+        assert_eq!(hud.layout_retry.unwrap().1, expected);
+    }
+    hud.windows.fail_workspace = false;
+    hud.windows.dpi = Some(144);
+    hud.layout_retry.as_mut().unwrap().0 = Instant::now();
+    hud.poll().unwrap();
+    assert!(hud.layout_retry.is_none() && hud.pill_presented_instant.is_some());
+    assert_eq!(hud.layout.as_ref().unwrap().scale, 1.5);
 }
 
 #[test]
@@ -3238,7 +3379,7 @@ fn tall_review_scrolls_by_whole_lines_through_the_confirmation_hint() {
     assert_eq!(vp.height + card.overflow, card.summary.height);
     assert!(
         card.detail
-            .ends_with("Test line 60\nClick Confirm physically")
+            .ends_with("Test line 60\nOnly you can confirm this")
     );
 
     // Compare each visible pixel with the corresponding rows of an uncut card.
@@ -3334,7 +3475,7 @@ async fn a_long_request_scrolls_without_moving_actions_or_the_uplink_name() {
     .unwrap();
     let before = h.pill.clone().unwrap();
     let l = h.layout.as_ref().unwrap();
-    assert_eq!(l.card.as_ref().unwrap().title, "ACP Studio");
+    assert_eq!(l.card.as_ref().unwrap().title, "Studio asks for permission");
     assert_eq!(
         h.windows.permission_hit,
         Some((1, l.card.as_ref().unwrap().detail_viewport(l.scale)))

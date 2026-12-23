@@ -1,0 +1,104 @@
+//! Opt-in start at login through a LaunchAgent.
+use std::{ffi::OsStr, io, path::PathBuf, process::Command};
+
+const LABEL: &str = "io.github.lymvista.deskdive.daemon";
+
+fn agent_path() -> io::Result<PathBuf> {
+    let home = std::env::home_dir()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Home directory unavailable"))?;
+    Ok(home.join(format!("Library/LaunchAgents/{LABEL}.plist")))
+}
+
+/// launchd starts the daemon again when it exits with an error.
+pub fn managed() -> bool {
+    std::env::var_os("XPC_SERVICE_NAME").as_deref() == Some(OsStr::new(LABEL))
+}
+
+fn agent(arguments: &[String], log: &str) -> String {
+    let string = |text: &str| {
+        let text = text
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;");
+        format!("<string>{text}</string>")
+    };
+    let arguments: String = arguments.iter().map(|a| string(a)).collect();
+    let log = string(log);
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+<key>Label</key><string>{LABEL}</string>
+<key>ProgramArguments</key><array>{arguments}</array>
+<key>RunAtLoad</key><true/>
+<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+<key>LimitLoadToSessionType</key><string>Aqua</string>
+<key>ProcessType</key><string>Interactive</string>
+<key>StandardOutPath</key>{log}
+<key>StandardErrorPath</key>{log}
+</dict>
+</plist>
+"#
+    )
+}
+
+fn launchctl(arguments: &[&str]) -> io::Result<()> {
+    let output = Command::new("/bin/launchctl").args(arguments).output()?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let reason = String::from_utf8_lossy(&output.stderr);
+    Err(io::Error::other(format!("launchctl: {}", reason.trim())))
+}
+
+/// `arguments` starts with the absolute path of the executable.
+pub fn enable(arguments: &[String], log: &str) -> io::Result<PathBuf> {
+    unsafe extern "C" {
+        fn getuid() -> u32;
+    }
+    let path = agent_path()?;
+    std::fs::create_dir_all(path.parent().expect("agent directory"))?;
+    std::fs::write(&path, agent(arguments, log))?;
+    let domain = format!("gui/{}", unsafe { getuid() });
+    if launchctl(&["print", &format!("{domain}/{LABEL}")]).is_err() {
+        launchctl(&["bootstrap", &domain, &path.to_string_lossy()])?;
+    }
+    Ok(path)
+}
+
+/// Leaves a running daemon alone. False if it was not enabled.
+pub fn disable() -> io::Result<bool> {
+    match std::fs::remove_file(agent_path()?) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn launch_agent_is_a_valid_property_list_that_restarts_only_after_a_failure() {
+        use std::{io::Write, process::*};
+        let text = super::agent(
+            &["/Apps & <Tools>/deskdive".into(), "daemon".into()],
+            "/log",
+        );
+        let mut lint = Command::new("/usr/bin/plutil")
+            .args(["-convert", "json", "-o", "-", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        lint.stdin
+            .take()
+            .unwrap()
+            .write_all(text.as_bytes())
+            .unwrap();
+        let output = lint.wait_with_output().unwrap();
+        let agent: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(agent["ProgramArguments"][0], "/Apps & <Tools>/deskdive");
+        assert_eq!(agent["KeepAlive"]["SuccessfulExit"], false);
+    }
+}

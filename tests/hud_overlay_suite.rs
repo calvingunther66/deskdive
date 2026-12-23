@@ -1264,7 +1264,7 @@ async fn pill_gestures_toggle_once_or_snap_and_keep_the_acknowledged_anchor() {
     hud.set_hud_anchor(HudAnchor::MiddleRight);
     hud.present_hud(scene, HudContext::default()).await.unwrap();
     let docked = hud.render().unwrap().unwrap().layout.bounds;
-    assert_eq!(docked.x + docked.width as i32, 0);
+    assert_eq!(docked.x + docked.width as i32, -18);
     assert_eq!(docked.y + docked.height as i32 / 2, 300);
 }
 
@@ -1283,14 +1283,15 @@ async fn pill_stop_stays_live_at_all_six_fractional_scale_docks() {
     hud.present_hud(scene, HudContext::default()).await.unwrap();
     let mut face = hud.render().unwrap().unwrap().layout;
     let stop = face.stop.unwrap();
-    let right = -(face.bounds.width as i32);
+    let left = -960 + 18;
+    let right = -(face.bounds.width as i32) - 18;
     for (anchor, x, y, left, top) in [
-        (TopLeft, -900, 30, -960, 18),
+        (TopLeft, -900, 30, left, 18),
         (TopRight, -40, 30, right, 18),
-        (MiddleLeft, -900, 300, -960, 267),
+        (MiddleLeft, -900, 300, left, 267),
         (MiddleRight, -40, 300, right, 267),
-        (BottomLeft, -900, 590, -960, 534),
-        (BottomRight, -40, 590, right, 534),
+        (BottomLeft, -900, 590, left, 534 - 18),
+        (BottomRight, -40, 590, right, 534 - 18),
     ] {
         hud.press(face.bounds.x + 66, face.bounds.y + 33);
         hud.motion(x, y);
@@ -1572,7 +1573,8 @@ async fn idle_recording_has_no_extra_surface_or_popover_height() {
     let anchor = PillLayout::new(&scene, scene.bounds).bounds;
     let mut fonts = cosmic_text::FontSystem::new();
     let view = panel::render(&idle, Locale::En, anchor, scene.bounds, 1., &mut fonts).unwrap();
-    assert_eq!((view.bounds.width, view.bounds.height), (336, 424));
+    // No agent and no model leaves the header a single line.
+    assert_eq!((view.bounds.width, view.bounds.height), (336, 412));
 }
 
 #[tokio::test]
