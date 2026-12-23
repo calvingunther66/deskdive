@@ -517,6 +517,41 @@ async fn double_escape_ignores_synthetic_keys_and_escapes_outside_the_window() {
     until_state(&control, SessionState::Terminated).await;
 }
 
+#[tokio::test(start_paused = true)]
+async fn only_the_hud_can_start_again_after_a_client_asks() {
+    let io = Arc::new(Harness::default());
+    let control = io.start().await;
+    let ask = || async {
+        assert!(matches!(
+            control.observe(CaptureRequest::default()).await,
+            Err(ControlError::Blocked(SessionState::Terminated))
+        ));
+    };
+    io.hud.push(OverlayEvent::StopClicked);
+    until_state(&control, SessionState::Terminated).await;
+
+    // A call already on its way when Stop was pressed is not a new request.
+    ask().await;
+    io.hud.push(OverlayEvent::ResumeClicked);
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    let state = control.status().await.unwrap().state;
+    assert_eq!(state, SessionState::Terminated);
+
+    // Asking changes nothing until someone answers, and Cancel withdraws it.
+    ask().await;
+    ask().await;
+    io.hud.push(OverlayEvent::StopClicked);
+    io.hud.push(OverlayEvent::ResumeClicked);
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    let state = control.status().await.unwrap().state;
+    assert_eq!(state, SessionState::Terminated);
+
+    ask().await;
+    io.hud.push(OverlayEvent::ResumeClicked);
+    until_state(&control, SessionState::Ready).await;
+    control.observe(CaptureRequest::default()).await.unwrap();
+}
+
 #[tokio::test]
 async fn cancelling_pill_edit_pauses_and_discards_late_submission() {
     let io = Arc::new(Harness::default());

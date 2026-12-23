@@ -267,7 +267,13 @@ impl Application {
     pub(super) fn pump(&self, mut windows: Option<&mut Windows>) {
         unsafe {
             let before = windows.as_ref().map_or(0, |w| w.events.len());
-            let until = msg!(class(c"NSDate"), c"distantFuture", Id);
+            // A window that ignores the mouse is not told when the pointer moves
+            // from a rounded corner onto a button, so look again shortly.
+            let until = if windows.as_ref().is_some_and(|w| w.pointer_on_corner()) {
+                msg!(class(c"NSDate"), c"dateWithTimeIntervalSinceNow:", Id, f64 => 0.05)
+            } else {
+                msg!(class(c"NSDate"), c"distantFuture", Id)
+            };
             let e = msg!(self.0, c"nextEventMatchingMask:untilDate:inMode:dequeue:", Id,
                 u64 => u64::MAX, Id => until, Id => NSDefaultRunLoopMode, ObjcBool => YES);
             if !e.is_null() && !windows.as_mut().is_some_and(|w| w.handle(e)) {
@@ -841,6 +847,13 @@ impl Windows {
             let local = CGPoint::new(at.x - self.origin.0, self.origin.1 - at.y);
             unsafe { deskdive_stage_click(stage.0, local) };
         }
+    }
+
+    fn pointer_on_corner(&self) -> bool {
+        self.visible
+            && [&self.pill, &self.panel]
+                .iter()
+                .any(|s| s.ordered && s.ignoring && s.input.is_some())
     }
 
     fn sync_hover(&mut self, cursor: Option<CGPoint>) {

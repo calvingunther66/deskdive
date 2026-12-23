@@ -173,6 +173,40 @@ fn require_permission(granted: bool, setting: &str) -> Result<(), DesktopError> 
     Ok(())
 }
 
+/// Ask macOS to prompt for whatever is missing, and return those settings. A
+/// daemon started by an application does not inherit the terminal's permissions.
+/// Accessibility covers Input Monitoring.
+pub(crate) fn request_access() -> Vec<&'static str> {
+    let mut missing = vec![];
+    let screen = core_graphics::access::ScreenCaptureAccess;
+    if !screen.preflight() {
+        screen.request();
+        missing.push("Screen Recording");
+    }
+    if !unsafe { CGPreflightPostEventAccess() } {
+        // macOS 27.4 neither prompts for nor lists a bare executable here, so
+        // the daemon's message and docs/macos.md explain how to add it.
+        unsafe {
+            let options = OwnedCF(CFDictionaryCreate(
+                std::ptr::null(),
+                &kAXTrustedCheckOptionPrompt,
+                &kCFBooleanTrue,
+                1,
+                &raw const kCFTypeDictionaryKeyCallBacks,
+                &raw const kCFTypeDictionaryValueCallBacks,
+            ));
+            AXIsProcessTrustedWithOptions(options.0);
+        }
+        missing.push("Accessibility");
+    }
+    missing
+}
+
+/// macOS updates this answer while the process runs, unlike Screen Recording.
+pub(crate) fn accessibility_allowed() -> bool {
+    unsafe { AXIsProcessTrusted() != 0 }
+}
+
 fn check_access() -> Result<(), DesktopError> {
     require_permission(unsafe { CGPreflightPostEventAccess() }, "Accessibility")
 }
@@ -187,7 +221,9 @@ unsafe extern "C" {
 }
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {
+    static kAXTrustedCheckOptionPrompt: CFRef;
     fn AXIsProcessTrusted() -> u8;
+    fn AXIsProcessTrustedWithOptions(options: CFRef) -> u8;
     fn AXUIElementCreateSystemWide() -> CFRef;
     fn AXUIElementGetTypeID() -> usize;
     fn AXUIElementGetPid(element: CFRef, pid: *mut i32) -> i32;
@@ -198,6 +234,18 @@ unsafe extern "C" {
 }
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
+    static kCFBooleanTrue: CFRef;
+    // Callback tables that are only passed on by address.
+    static kCFTypeDictionaryKeyCallBacks: u8;
+    static kCFTypeDictionaryValueCallBacks: u8;
+    fn CFDictionaryCreate(
+        allocator: CFRef,
+        keys: *const CFRef,
+        values: *const CFRef,
+        count: isize,
+        key_callbacks: *const u8,
+        value_callbacks: *const u8,
+    ) -> CFRef;
     fn CFRelease(value: CFRef);
     fn CFEqual(a: CFRef, b: CFRef) -> u8;
     fn CFDictionaryGetValue(dict: CFRef, key: CFRef) -> objc::Id;

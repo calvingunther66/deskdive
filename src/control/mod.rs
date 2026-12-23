@@ -507,6 +507,9 @@ pub struct ControlConfig {
     pub double_escape_window: Duration,
     pub review_timeout: Duration,
     pub model_timeout: Duration,
+    /// Stop watching the keyboard and mouse after this long without work, and
+    /// at once after Stop. The next request starts watching again before it runs.
+    pub idle_input_release: Option<Duration>,
     pub capture: CaptureRequest,
 }
 
@@ -551,6 +554,7 @@ impl From<&crate::config::ControlSettings> for ControlConfig {
             double_escape_window: DOUBLE_ESCAPE_WINDOW,
             review_timeout: Duration::from_secs(10),
             model_timeout: Duration::from_secs(settings.model_timeout_secs.unwrap_or(60)),
+            idle_input_release: None,
             capture: CaptureRequest {
                 monitor_id: settings.monitor_id.clone(),
                 ..Default::default()

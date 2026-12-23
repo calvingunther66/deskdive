@@ -36,6 +36,23 @@ In Claude Code, type: `Monitor "deskdive listen". Each line is me speaking.` The
 
 `listen` is left out of builds made with an SDK older than macOS 26.
 
+## Claude chats and Cowork
+
+The Claude desktop app can give DeskDive to ordinary chats and Cowork tasks, with no Claude Code session. Quit Claude, add this to `mcpServers` in `~/Library/Application Support/Claude/claude_desktop_config.json`, then reopen it:
+
+```json
+"deskdive": { "command": "/Users/you/.local/bin/deskdive", "args": ["mcp", "--shared"] }
+```
+
+- `--shared` is required. Claude starts one copy for chats and another for Cowork, and without it the second one fails with "couldn't start for Cowork and Code sessions".
+- Claude starts DeskDive under its own identity, so macOS asks for Screen Recording and Accessibility for `deskdive` itself, even if your terminal already has them. Allow Screen Recording first. macOS 27.4 does not list a command-line program under Accessibility by itself: drag `deskdive` from Finder into that list (System Settings may call it System & App Protection Override), or add it with **+**. DeskDive restarts itself once Accessibility is on.
+- macOS ties both permissions to the code signature. A binary you build yourself is ad-hoc signed, so replacing it loses them, and the old switch can stay on without working: remove the entry with **−** and add it again. Sign each build with the same certificate and identifier to keep them: `codesign --force --identifier <your.identifier> --sign <certificate> deskdive`.
+- Sessions started on the web or a phone reach local servers only through the desktop app, while it is open and the Mac is awake.
+- Confirmation cards and Resume after a physical takeover are local on purpose. Nobody can approve them from a phone.
+- The pill leaves the screen after a few seconds of idling, or after Stop. When a chat asks for the screen after a Stop, the pill returns with "Allow a new session?": press play to allow it. The chat cannot lift a Stop itself.
+
+- DeskDive watches the keyboard and mouse only so that you can take over. It stops after a minute without work, and at once after Stop, so the menu bar no longer lists it as using them. The next request starts watching again before anything moves.
+
 ## Window focus
 
 `focus_window` accepts a window ID, an application name, or a window title, in that order:

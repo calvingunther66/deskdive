@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use futures::{StreamExt, future::BoxFuture, stream::BoxStream};
+use futures::{FutureExt, StreamExt, future::BoxFuture, stream::BoxStream};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -29,6 +29,7 @@ use session::Step;
 pub(super) mod review;
 use review::Pending;
 
+const START_REQUEST_DELAY: Duration = Duration::from_secs(5);
 const MAX_AUDIO_CHUNKS: usize = 512;
 const MAX_AUDIO_SAMPLES: usize = 24_000 * 60;
 
@@ -107,6 +108,9 @@ pub(super) struct Owner {
     pub(super) outcomes: broadcast::Sender<ReviewOutcome>,
     budget: Option<BudgetGuard>,
     monitor: MonitorState,
+    /// Nobody uses the desktop, so its input is not being watched.
+    watch_resting: bool,
+    last_active: tokio::time::Instant,
     input_use: InputUse,
     review_ctrl: bool,
     status: ControlStatus,
@@ -126,6 +130,9 @@ pub(super) struct Owner {
     annotations: Option<canvas::Annotations>,
     last_escape: Option<InputEvent>,
     takeover_until: Option<Instant>,
+    stopped_at: Option<tokio::time::Instant>,
+    /// The stopped HUD shows a client's request to start again.
+    start_asked: bool,
     progress: gate::ProgressGuard,
     verify_budget: work::VerifyBudget,
     decider_calls_saved: u64,
@@ -210,6 +217,8 @@ impl Owner {
             outcomes: broadcast::channel(16).0,
             budget,
             monitor: MonitorState::Healthy,
+            watch_resting: false,
+            last_active: tokio::time::Instant::now(),
             input_use: InputUse::Free,
             review_ctrl: false,
             events,
@@ -240,6 +249,8 @@ impl Owner {
             annotations: None,
             last_escape: None,
             takeover_until: None,
+            stopped_at: None,
+            start_asked: false,
             progress: gate::ProgressGuard::default(),
             verify_budget: work::VerifyBudget::default(),
             decider_calls_saved: 0,
@@ -319,6 +330,7 @@ impl Owner {
             let draining_audio = self.finish_if_idle().await;
             if state != self.status.state {
                 state = self.status.state;
+                self.last_active = tokio::time::Instant::now();
                 let _ = self.events.send(SessionEvent::State(state));
                 self.refresh_local_panel();
             }
@@ -332,6 +344,7 @@ impl Owner {
             let has_pending = self.pending.is_some();
             let can_request = self.job.is_none() && self.browser_check.is_none();
             let has_work = self.has_work();
+            let rest_at = self.watch_rest_at();
             let entry_watch = self.pending.as_mut().and_then(|p| p.entry_watch.as_mut());
             tokio::select! {
                 biased;
@@ -354,27 +367,27 @@ impl Owner {
                         }
                         self.input(event).await;
                     }
-                    failure => {
-                        self.monitor = MonitorState::Failed;
-                        let caps = self.desktop.capabilities();
-                        if caps.capture && !caps.input_injection {
-                            // The optional monitor cannot revoke read-only observation.
-                            continue;
-                        }
-                        self.status.pause_cause = Some(PauseCause::MonitorLost);
-                        let reason = failure.and_then(Result::err).map_or_else(|| "disconnected".into(), |e| e.to_string());
-                        self.pause_with_error(format!("Physical input monitor unavailable: {reason}")).await;
-                    }
+                    failure => self.monitor_failed(failure.and_then(Result::err)).await,
                 },
                 Some(event) = hud.next() => match event {
-                    Ok(event) => self.overlay_event(event, &mut inputs).await,
+                    Ok(event) => {
+                        if event != OverlayEvent::StopClicked {
+                            self.watch_input(&mut inputs).await;
+                        }
+                        self.overlay_event(event, &mut inputs).await;
+                    }
                     Err(_) => { let _ = self.interrupt(Terminated).await; }
                 },
                 reason = async { entry_watch.unwrap().await }, if can_request && entry_watch.is_some() => {
                     self.reject_review(reason).await;
                 }
                 control = controls.recv() => match control {
-                    Some(control) => self.control(control, &mut inputs).await,
+                    Some(control) => {
+                        if self.needs_watch(&control) {
+                            self.watch_input(&mut inputs).await;
+                        }
+                        self.control(control, &mut inputs).await;
+                    }
                     None => break,
                 },
                 (origin, text, reply, shortcut) = async { self.browser_check.as_mut().unwrap().await }, if self.browser_check.is_some() => {
@@ -385,9 +398,11 @@ impl Owner {
                     }
                 }
                 Some(action) = panel.next(), if self.runtime.handle_panel_locally => {
+                    self.watch_input(&mut inputs).await;
                     self.handle_panel_action(action).await;
                 }
                 Some(action) = tray_actions.next(), if self.runtime.handle_panel_locally => {
+                    self.watch_input(&mut inputs).await;
                     self.handle_panel_action(action).await;
                 }
                 res = tray_avail.changed(), if watch_tray && self.runtime.handle_panel_locally => match res {
@@ -416,6 +431,7 @@ impl Owner {
                         let work = *work;
                         self.record_work(&work);
                         self.job = None;
+                        self.last_active = tokio::time::Instant::now();
                         if self.input_use == InputUse::Actuating { self.input_use = InputUse::Free; }
                         self.active_command = None;
                         self.review_observation = match completion {
@@ -479,6 +495,9 @@ impl Owner {
                 }
                 request = requests.recv(), if can_request => match request {
                     Some(Request::Submit(queued_at, owner, envelope, update, options, reply)) => {
+                        if !blocked(self.status.state) {
+                            self.watch_input(&mut inputs).await;
+                        }
                         let grant = match owner.filter(|_| self.authority.is_active()) {
                             Some(owner) => {
                                 match self.authority.acquire(owner, None, Instant::now().into()) {
@@ -501,7 +520,11 @@ impl Owner {
                         self.submit(envelope, update, reply).await;
                     }
                     Some(Request::Observe(request, roi, reply)) => {
+                        if !blocked(self.status.state) {
+                            self.watch_input(&mut inputs).await;
+                        }
                         if blocked(self.status.state) {
+                            self.ask_to_start().await;
                             let _ = reply.send(Err(ControlError::Blocked(self.status.state)));
                             continue;
                         }
@@ -544,6 +567,10 @@ impl Owner {
                     let _ = reply.send(result);
                 }
                 _ = tokio::time::sleep(Duration::from_millis(50)), if draining_audio => {}
+                _ = async { tokio::time::sleep_until(rest_at.unwrap()).await }, if rest_at.is_some() => {
+                    self.watch_resting = true;
+                    inputs = Box::pin(futures::stream::pending());
+                }
             }
         }
         let _ = self.interrupt(Terminated).await;
@@ -699,7 +726,7 @@ impl Owner {
                     self.monitor = MonitorState::AwaitingPhysicalInput;
                     return;
                 }
-                if matches!(self.status.state, Paused | Editing) {
+                if matches!(self.status.state, Paused | Editing) || self.start_asked {
                     let _ = self.resume().await;
                 }
             }
@@ -824,8 +851,12 @@ impl Owner {
                 InputUse::Pointing(cue) => cue.point,
                 _ => None,
             },
-            notice: matches!(self.input_use, InputUse::Pointing(_))
-                .then_some(crate::i18n::MsgKey::PointingActive),
+            notice: if self.start_asked {
+                Some(crate::i18n::MsgKey::StartRequested)
+            } else {
+                matches!(self.input_use, InputUse::Pointing(_))
+                    .then_some(crate::i18n::MsgKey::PointingActive)
+            },
             ..Default::default()
         }
     }

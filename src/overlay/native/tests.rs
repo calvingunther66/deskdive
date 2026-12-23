@@ -209,6 +209,72 @@ fn control_cue_outlives_quick_steps_and_ends_at_once_on_takeover() {
 }
 
 #[test]
+fn quiet_pill_leaves_the_screen_until_something_happens() {
+    let mut hud = Hud::new(
+        TestSurfaces {
+            control: Some(Default::default()),
+            ..Default::default()
+        },
+        Events::default(),
+    );
+    let rests_after = |hud: &mut Hud<TestSurfaces>, delay: Duration| {
+        let now = Instant::now();
+        hud.sync_rest(now).unwrap();
+        let since = hud.quiet_since.unwrap();
+        hud.sync_rest(since + delay - FRAME).unwrap();
+        assert!(hud.windows.visible);
+        hud.sync_rest(since + delay).unwrap();
+        assert!(!hud.windows.visible);
+        // Nothing left to draw, so the worker must not spin or map it again.
+        assert_ne!(hud.wait_duration(now), Some(FRAME));
+        hud.poll().unwrap();
+        assert!(!hud.windows.visible);
+    };
+
+    hud.present(scene(PillState::Ready), true).unwrap();
+    rests_after(&mut hud, READY_REST);
+    // A capture shows who is looking, even when no action follows.
+    hud.request(Command::Hide).unwrap();
+    assert!(!hud.windows.visible);
+    hud.request(Command::Restore).unwrap();
+    assert!(hud.windows.visible);
+    rests_after(&mut hud, READY_REST);
+    hud.request(Command::TogglePanel).unwrap();
+    assert!(hud.windows.visible && hud.chrome.open);
+    hud.sync_rest(Instant::now() + READY_REST * 2).unwrap();
+    assert!(hud.windows.visible);
+
+    hud.present(scene(PillState::Terminated), true).unwrap();
+    assert!(hud.layout.as_ref().unwrap().stop.is_none());
+    rests_after(&mut hud, STOPPED_REST);
+    hud.context.notice = Some(MsgKey::StartRequested);
+    hud.present(scene(PillState::Terminated), true).unwrap();
+    let layout = hud.layout.as_ref().unwrap();
+    let answers = [layout.resume, layout.stop];
+    // The request comes long after the old Stop target has expired.
+    hud.prior_stops.clear();
+    let mut events = hud.events.stream();
+    for (region, expected) in answers
+        .into_iter()
+        .zip([OverlayEvent::ResumeClicked, OverlayEvent::StopClicked])
+    {
+        hud.windows.inputs.push(click(region));
+        hud.poll().unwrap();
+        assert_eq!(
+            events.next().now_or_never().unwrap().unwrap().unwrap(),
+            expected
+        );
+    }
+    rests_after(&mut hud, REQUEST_REST);
+
+    for busy in [PillState::Running, PillState::Paused, PillState::Listening] {
+        hud.present(scene(busy), true).unwrap();
+        hud.sync_rest(Instant::now()).unwrap();
+        assert!(hud.windows.visible && hud.quiet_since.is_none());
+    }
+}
+
+#[test]
 fn surfaces_with_their_own_pointer_animate_clicks_off_the_canvas() {
     for own in [false, true] {
         let mut hud = Hud::new(

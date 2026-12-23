@@ -144,10 +144,26 @@ impl Owner {
             self.progress = gate::ProgressGuard::default();
             self.status.state = Ready;
             self.status.pause_cause = None;
+            self.start_asked = false;
             self.listen();
             self.present().await?;
         }
         Ok(())
+    }
+
+    /// A client asked for the screen after Stop. Only the person at the screen
+    /// can start again, so show them the request instead of ending the matter.
+    pub(super) async fn ask_to_start(&mut self) {
+        // Calls already in flight when Stop was pressed are not a new request.
+        let fresh = self
+            .stopped_at
+            .is_none_or(|at| at.elapsed() >= START_REQUEST_DELAY);
+        if self.status.state == Terminated && fresh {
+            self.start_asked = true;
+            if let Err(error) = self.present().await {
+                self.report_error(error);
+            }
+        }
     }
 
     pub(super) async fn apply_execution_mode(
@@ -271,6 +287,10 @@ impl Owner {
         self.retire_generation();
         self.status.scene_revision += 1;
         self.status.state = state;
+        self.start_asked = false;
+        if state == Terminated {
+            self.stopped_at = Some(tokio::time::Instant::now());
+        }
         if state != Paused {
             self.status.pause_cause = None;
         }

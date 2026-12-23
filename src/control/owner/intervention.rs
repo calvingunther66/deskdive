@@ -10,6 +10,71 @@ pub(super) enum InputUse {
 }
 
 impl Owner {
+    /// When to stop watching input. Between steps it stays on, so that a person
+    /// can still take over while the model thinks.
+    pub(super) fn watch_rest_at(&self) -> Option<tokio::time::Instant> {
+        let release = self.config.idle_input_release?;
+        let busy = self.job.is_some()
+            || self.pending.is_some()
+            || self.browser_check.is_some()
+            || self.speech.is_some()
+            || self.playback.is_some()
+            || self.authority.current_owner().is_some()
+            || self.dialogue.as_ref().is_some_and(|brain| !brain.dormant);
+        if self.watch_resting || self.monitor != MonitorState::Healthy || busy {
+            return None;
+        }
+        match self.status.state {
+            Terminated => Some(self.last_active),
+            Ready | Paused => Some(self.last_active + release),
+            _ => None,
+        }
+    }
+
+    pub(super) fn needs_watch(&self, control: &Control) -> bool {
+        match control {
+            Control::Resume(_) => true,
+            Control::AcquireGrant(..)
+            | Control::BeginEdit(_)
+            | Control::Command(..)
+            | Control::Interrupt(..)
+            | Control::ResetSession(..)
+            | Control::SetMuted(false, _) => !matches!(self.status.state, Paused | Terminated),
+            _ => false,
+        }
+    }
+
+    /// Watch input again before anything can act on the desktop.
+    pub(super) async fn watch_input(
+        &mut self,
+        inputs: &mut BoxStream<'static, Result<InputEvent, DesktopError>>,
+    ) {
+        self.last_active = tokio::time::Instant::now();
+        if !std::mem::take(&mut self.watch_resting) {
+            return;
+        }
+        *inputs = self.desktop.events();
+        // Without a working watcher, pause here rather than after the action.
+        match inputs.next().now_or_never() {
+            None => {}
+            Some(Some(Ok(event))) => self.input(event).await,
+            Some(failure) => self.monitor_failed(failure.and_then(Result::err)).await,
+        }
+    }
+
+    pub(super) async fn monitor_failed(&mut self, error: Option<DesktopError>) {
+        self.monitor = MonitorState::Failed;
+        let caps = self.desktop.capabilities();
+        if caps.capture && !caps.input_injection {
+            // The optional monitor cannot revoke read-only observation.
+            return;
+        }
+        self.status.pause_cause = Some(PauseCause::MonitorLost);
+        let reason = error.map_or_else(|| "disconnected".into(), |e| e.to_string());
+        self.pause_with_error(format!("Physical input monitor unavailable: {reason}"))
+            .await;
+    }
+
     fn cue(&mut self, cue: PointingCue) {
         if let Some(brain) = &mut self.dialogue
             && let Some(epoch) = brain.epoch

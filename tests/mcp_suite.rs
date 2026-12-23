@@ -904,7 +904,13 @@ async fn remote_resume_cannot_clear_physical_pause_or_stop() {
         "terminated"
     );
     assert_blocked(&replies[4], "terminated");
-    assert_blocked(&replies[5], "terminated");
+    // Looking after a stop also says who can allow a new session.
+    let refused = &replies[5]["error"];
+    assert_eq!(refused["code"], -32001);
+    assert_eq!(refused["data"]["state"], "terminated");
+    let message = refused["message"].as_str().unwrap();
+    assert!(message.starts_with(&ERR_MCP_BLOCKED.replace("{}", "terminated")));
+    assert!(message.contains("pressing play"));
     assert_blocked(&replies[6], "terminated");
     assert_blocked(&replies[7], "terminated");
     assert_eq!(io.applied.lock().unwrap().len(), 1);

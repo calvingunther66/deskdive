@@ -272,6 +272,14 @@ pub(super) struct InteractiveLayout {
 
 pub const DEFAULT_TOP_OFFSET: u32 = 18;
 
+/// Stop has nothing to stop on a pill that asks to start again.
+pub(super) fn stop_label(state: &PillState) -> MsgKey {
+    match state {
+        PillState::Terminated => MsgKey::BtnCancel,
+        _ => MsgKey::BtnStop,
+    }
+}
+
 fn rect(x: u32, y: u32, width: u32, height: u32) -> Rect {
     Rect {
         x: x as i32,
@@ -369,7 +377,7 @@ impl PillLayout {
             live_width: 0,
         };
         let stop_w = (34.
-            + (render::measure_text(fonts, c.text(MsgKey::BtnStop), None, s, Weight::SEMIBOLD).0
+            + (render::measure_text(fonts, c.text(stop_label(state)), None, s, Weight::SEMIBOLD).0
                 as f32
                 / s))
             .ceil() as u32;
@@ -382,9 +390,11 @@ impl PillLayout {
                 (render::measure_text(fonts, c.text(key), None, s, Weight::SEMIBOLD).0 as f32 / s)
                     .ceil() as u32
             };
-            let stopped = *state == PillState::Terminated;
+            // A notice on a stopped pill is a request to start again.
+            let asks = *state == PillState::Terminated && notice.is_some();
+            let stopped = *state == PillState::Terminated && !asks;
             let editing = *state == PillState::Editing;
-            let paused = *state == PillState::Paused;
+            let paused = *state == PillState::Paused || asks;
             let mut labels = [
                 StatusReady,
                 StatusListening,

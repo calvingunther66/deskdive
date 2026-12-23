@@ -378,6 +378,71 @@ async fn double_escape_uses_server_intervals_even_when_delivery_is_batched() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn an_idle_session_stops_watching_input_and_watches_again_before_acting() {
+    let desktop = Arc::new(Desktop::default());
+    let (watch, monitors): (Vec<_>, Vec<_>) = (0..4).map(|_| mpsc::unbounded()).unzip();
+    *desktop.monitors.lock().unwrap() = monitors.into_iter().rev().collect();
+    let mut resting = config();
+    resting.idle_input_release = Some(Duration::from_secs(60));
+    let control = desktop.start_with(resting, Arc::new(NoopDecider)).await;
+
+    tokio::time::sleep(Duration::from_secs(50)).await;
+    submit(&control, press("a")).await;
+    tokio::time::sleep(Duration::from_secs(50)).await;
+    assert!(!watch[0].is_closed(), "a step restarts the wait");
+    tokio::time::sleep(Duration::from_secs(11)).await;
+    assert!(watch[0].is_closed());
+
+    // Reading the state is not work. A step is, and people can interrupt it.
+    control.status().await.unwrap();
+    assert_eq!(desktop.monitors.lock().unwrap().len(), 3);
+    let active = stall(&desktop.io, &control).await;
+    assert!(!watch[1].is_closed());
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    watch[1]
+        .unbounded_send(Ok(InputEvent {
+            server_time_ms: None,
+            at: Instant::now(),
+            source: InputSource::Physical,
+            kind: key("a"),
+        }))
+        .unwrap();
+    assert!(active.await.unwrap().is_err());
+    assert_eq!(control.status().await.unwrap().state, SessionState::Paused);
+
+    // Stop ends the watch without the wait.
+    control.resume().await.unwrap();
+    desktop.io.hud.push(OverlayEvent::StopClicked);
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert_eq!(
+        control.status().await.unwrap().state,
+        SessionState::Terminated
+    );
+    assert!(watch[1].is_closed());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_watch_that_cannot_start_again_blocks_the_action() {
+    let desktop = Arc::new(Desktop::default());
+    let (_first, first) = mpsc::unbounded();
+    let (broken, second) = mpsc::unbounded();
+    broken
+        .unbounded_send(Err(DesktopError::Unavailable("Input Monitoring".into())))
+        .unwrap();
+    *desktop.monitors.lock().unwrap() = vec![second, first];
+    let mut resting = config();
+    resting.idle_input_release = Some(Duration::from_secs(60));
+    let control = desktop.start_with(resting, Arc::new(NoopDecider)).await;
+    tokio::time::sleep(Duration::from_secs(61)).await;
+
+    let header = envelope(&control.status().await.unwrap());
+    let result = control.submit(header, press("a")).await;
+    assert!(!matches!(result, Ok(ResultMsg::Verified(_))), "{result:?}");
+    assert!(desktop.io.applied.lock().unwrap().is_empty());
+    assert_eq!(control.status().await.unwrap().state, SessionState::Paused);
+}
+
 #[tokio::test]
 async fn monitor_eof_and_errors_lock_idle_and_active_sessions_until_physical_recovery() {
     for active in [true, false] {

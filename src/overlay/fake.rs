@@ -113,7 +113,7 @@ impl FakeOverlay {
             PillState::Paused => context
                 .pause_cause
                 .map(crate::control::PauseCause::message_key),
-            PillState::Running => context.notice,
+            PillState::Running | PillState::Terminated => context.notice,
             _ => None,
         };
         state.scene = Some(scene);
