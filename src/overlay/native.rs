@@ -37,6 +37,11 @@ const SPEECH_EXPANSION: Duration = Duration::from_millis(160);
 const CONTROL_BRIGHT: Duration = Duration::from_secs(1);
 /// About as long as a model thinks between two steps.
 const CONTROL_HOLD: Duration = Duration::from_secs(10);
+/// An idle pill leaves the screen, so a resident daemon is not always in view.
+const READY_REST: Duration = Duration::from_secs(4);
+const STOPPED_REST: Duration = Duration::from_secs(2);
+/// A request to start again waits longer, because someone has to answer it.
+const REQUEST_REST: Duration = Duration::from_secs(30);
 
 pub(super) use super::{DrawUpdate, Surfaces};
 
@@ -569,6 +574,9 @@ struct Hud<S> {
     last_panel_gen: Option<u64>,
     control: (ControlCue, bool),
     step_ended: Option<Instant>,
+    /// The pill has nothing to say and is off the screen until something happens.
+    resting: bool,
+    quiet_since: Option<Instant>,
     options: HudOptions,
 }
 
@@ -631,6 +639,8 @@ impl<S: Surfaces> Hud<S> {
             last_panel_gen: Some(0),
             control: Default::default(),
             step_ended: None,
+            resting: false,
+            quiet_since: None,
             options,
             shared,
             context: HudContext::default(),
@@ -748,6 +758,7 @@ impl<S: Surfaces> Hud<S> {
                 Ok(())
             }
             Command::TogglePanel => {
+                self.wake()?;
                 if self.scene.is_none() {
                     self.present_ready()?;
                 }
@@ -867,6 +878,7 @@ impl<S: Surfaces> Hud<S> {
                             .into(),
                     )
                 })?;
+                self.wake()?;
                 self.replay = Some(replay);
                 self.redraw_replay()
             }
@@ -940,7 +952,8 @@ impl<S: Surfaces> Hud<S> {
                 {
                     self.restore()?;
                 }
-                Ok(())
+                // Whoever is at the screen should see that it was just captured.
+                self.wake()
             }
             Command::ForceHide => {
                 self.record_strategy(CaptureStrategy::Hide);
@@ -948,6 +961,50 @@ impl<S: Surfaces> Hud<S> {
             }
             Command::ForceRestore => self.restore(),
         }
+    }
+
+    fn wake(&mut self) -> ResultOf<()> {
+        self.quiet_since = Some(Instant::now());
+        if std::mem::take(&mut self.resting) && self.hidden == 0 {
+            self.deferred = true;
+            self.restore()?;
+        }
+        Ok(())
+    }
+
+    fn rest_delay(&self) -> Option<Duration> {
+        if !self.windows.shows_control()
+            || self.hidden != 0
+            || self.control.0 != ControlCue::Off
+            || self.chrome.open
+            || self.chrome.dragging()
+            || self.chrome.model.recording.is_active()
+            || self.replay.is_some()
+            || self.context.presentation != HudPresentation::None
+        {
+            return None;
+        }
+        let scene = self.scene.as_ref()?;
+        match scene.pill {
+            PillState::Ready if scene.shapes.is_empty() => Some(READY_REST),
+            PillState::Terminated if self.context.notice.is_some() => Some(REQUEST_REST),
+            PillState::Terminated => Some(STOPPED_REST),
+            _ => None,
+        }
+    }
+
+    fn sync_rest(&mut self, now: Instant) -> ResultOf<()> {
+        let Some(delay) = self.rest_delay() else {
+            self.quiet_since = None;
+            return Ok(());
+        };
+        let since = *self.quiet_since.get_or_insert(now);
+        if !self.resting && now.saturating_duration_since(since) >= delay {
+            self.resting = true;
+            self.set_focus(false)?;
+            self.set_mapped(false)?;
+        }
+        Ok(())
     }
 
     fn redraw_replay(&mut self) -> ResultOf<()> {
@@ -1210,7 +1267,7 @@ impl<S: Surfaces> Hud<S> {
                 .context
                 .pause_cause
                 .map(crate::control::PauseCause::message_key),
-            PillState::Running => self.context.notice,
+            PillState::Running | PillState::Terminated => self.context.notice,
             _ => None,
         };
         let mut layout = |notice| {
@@ -1316,6 +1373,8 @@ impl<S: Surfaces> Hud<S> {
         // The retained pixels may already differ from the server's copy.
         // Clear this flag only once the entire presentation has succeeded.
         self.deferred = true;
+        self.resting = false;
+        self.quiet_since = Some(now);
         if self.hidden == 0 {
             self.pending_remap |= !self.mapped;
             self.paint(now, true, upload_canvas)?;
@@ -1518,7 +1577,7 @@ impl<S: Surfaces> Hud<S> {
             let pill_input = self
                 .chrome
                 .input(layout)
-                .filter(|_| *state != PillState::Terminated)
+                .filter(|_| *state != PillState::Terminated || layout.stop.is_some())
                 .map(|rect| InputShape {
                     rect,
                     radius_px: if compact { 0 } else { layout.radius() },
@@ -1760,6 +1819,7 @@ impl<S: Surfaces> Hud<S> {
         let inputs = self.windows.poll()?;
         let retired = self.retire_cues();
         self.sync_control(Instant::now())?;
+        self.sync_rest(Instant::now())?;
         let Some(scene) = &self.scene else {
             return Ok(());
         };
@@ -1988,7 +2048,7 @@ impl<S: Surfaces> Hud<S> {
         if redraw {
             return self.present(self.scene.clone().unwrap(), false);
         }
-        if self.hidden != 0 {
+        if self.hidden != 0 || self.resting {
             self.deferred |= repaint;
             return Ok(());
         }
@@ -2019,7 +2079,7 @@ impl<S: Surfaces> Hud<S> {
         if self.scene.is_none() {
             return Ok(());
         }
-        if self.hidden > 0 {
+        if self.hidden > 0 || self.resting {
             self.deferred = true;
             return Ok(());
         }
@@ -2043,6 +2103,11 @@ impl<S: Surfaces> Hud<S> {
                 ended + CONTROL_HOLD
             });
         }
+        if !self.resting
+            && let Some(delay) = self.rest_delay()
+        {
+            until(self.quiet_since.unwrap_or(now) + delay);
+        }
         for at in self
             .confirm_armed_at
             .into_iter()
@@ -2061,7 +2126,7 @@ impl<S: Surfaces> Hud<S> {
                     - Duration::from_secs(left.saturating_sub(Duration::from_nanos(1)).as_secs()),
             );
         }
-        if self.hidden == 0 {
+        if self.hidden == 0 && !self.resting {
             if self.pending_remap || self.deferred {
                 until(now + FRAME);
             }

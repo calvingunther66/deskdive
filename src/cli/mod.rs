@@ -195,7 +195,7 @@ pub enum Command {
         language: Option<String>,
     },
     /// Serve desktop tools over line-delimited JSON-RPC on standard I/O.
-    #[command(after_help = examples!("mcp --print-config", "mcp --headless", "mcp --config deskdive.example.toml"))]
+    #[command(after_help = examples!("mcp --print-config", "mcp --shared", "mcp --headless"))]
     Mcp {
         /// Print an OpenCode stdio server configuration and exit.
         #[arg(long)]
@@ -203,6 +203,9 @@ pub enum Command {
         /// Hide the HUD while keeping desktop tools available on a connected display.
         #[arg(long)]
         headless: bool,
+        /// Join the resident daemon, starting it if needed, so several clients can connect at once. It keeps running after they exit.
+        #[arg(long, conflicts_with = "headless")]
+        shared: bool,
     },
     /// Register this executable's KDE desktop entry for KWin Wayland permissions.
     #[cfg(all(target_os = "linux", feature = "wayland"))]

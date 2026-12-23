@@ -53,7 +53,9 @@ fn needs_appkit(cli: &Cli) -> bool {
         Some(Command::Mcp {
             print_config,
             headless,
-        }) => !print_config && !headless,
+            shared,
+            // A shared server is only a client. The daemon owns the HUD.
+        }) => !print_config && !headless && !shared,
         Some(Command::Run { headless, .. }) => !headless,
         Some(Command::Doctor { .. })
         | Some(Command::SelfCheck)
@@ -339,7 +341,12 @@ async fn launch(
         )
     });
     let control = ControlHandle::start_with_runtime(
-        control::ControlConfig::from(&app),
+        control::ControlConfig {
+            // macOS shows people which programs watch their keyboard and mouse.
+            idle_input_release: cfg!(target_os = "macos")
+                .then_some(std::time::Duration::from_secs(60)),
+            ..control::ControlConfig::from(&app)
+        },
         desktop.clone(),
         overlay.clone(),
         audio.clone(),
@@ -449,6 +456,23 @@ impl LocalDaemonProcess {
     }
 
     async fn run_until_signal(&self) -> Result<Option<ExitStatusCode>, Error> {
+        let missing = tokio::task::spawn_blocking(desktop::request_access).await?;
+        for setting in &missing {
+            eprintln!(
+                "DeskDive needs {setting}. Allow deskdive in System Settings > Privacy & Security, or drag it into the list if it is missing. The daemon restarts by itself once Accessibility is on."
+            );
+        }
+        let awaits_access = missing.contains(&"Accessibility");
+        if let Some(end) = self.serve(awaits_access).await? {
+            return Ok(end);
+        }
+        // Clients reconnect on every request, so they find the new daemon.
+        tokio::task::block_in_place(|| self.start())?;
+        Ok(None)
+    }
+
+    /// Serve until a signal or stop request. None asks for a fresh daemon.
+    async fn serve(&self, awaits_access: bool) -> Result<Option<Option<ExitStatusCode>>, Error> {
         let session = launch(
             &Command::Daemon(DaemonCommand::Run),
             self.app.clone(),
@@ -479,12 +503,17 @@ impl LocalDaemonProcess {
         tokio::select! {
             res = &mut task => {
                 res.map_err(io::Error::other)??;
-                Ok(None)
+                Ok(Some(None))
             }
             sig = shutdown => {
                 server.cancellation_token().cancel();
                 task.await.map_err(io::Error::other)??;
-                Ok(Some(sig?))
+                Ok(Some(Some(sig?)))
+            }
+            () = desktop::accessibility_granted(), if awaits_access => {
+                server.cancellation_token().cancel();
+                task.await.map_err(io::Error::other)??;
+                Ok(None)
             }
         }
     }
@@ -513,6 +542,13 @@ impl DaemonProcess for LocalDaemonProcess {
         #[cfg(target_os = "linux")]
         if let Some(session) = self.session {
             cmd.args(["--session", session.id()]);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            // An MCP host or terminal that signals its own process group on exit
+            // must not take the daemon with it.
+            cmd.process_group(0);
         }
         cmd.args(["daemon", "run"])
             .stdin(std::process::Stdio::null())
@@ -580,6 +616,34 @@ impl DaemonProcess for LocalDaemonProcess {
 
     fn logs(&self) -> io::Result<Vec<String>> {
         read_daemon_logs()
+    }
+}
+
+/// Join the resident daemon, or start one. Hosts such as Claude Desktop launch
+/// several copies of one server together, so losing that race means joining the
+/// winner's daemon.
+async fn attach_shared(process: &LocalDaemonProcess) -> Result<IpcHost, Error> {
+    let attach = || IpcHost::attach(Arc::new(LocalIpcClient::connect_default()));
+    if let Some(host) = attach().await? {
+        return Ok(host);
+    }
+    let started = tokio::task::block_in_place(|| process.start());
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        if let Some(host) = attach().await? {
+            return Ok(host);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            let reason = match started {
+                Ok(_) => "it stopped again".to_string(),
+                Err(error) => error.to_string(),
+            };
+            return Err(format!(
+                "Could not start the shared daemon: {reason}. Close any `deskdive run` or `deskdive mcp` that runs without --shared, then see `deskdive daemon logs`."
+            )
+            .into());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
 }
 
@@ -1056,9 +1120,22 @@ async fn execute(mut cli: Cli) -> Result<(), Error> {
         }
     }
     let app = cli_app_config(&cli)?;
+    let shared = matches!(cli.command, Some(Command::Mcp { shared: true, .. }));
+    let shared = if shared {
+        let config_path = match &cli.config {
+            Some(path) => std::path::absolute(path)?,
+            None => default_toml_path()?,
+        };
+        let process = LocalDaemonProcess::from_cli(&cli, app.clone(), config_path);
+        Some(attach_shared(&process).await?)
+    } else {
+        None
+    };
     let command = cli.command.take().ok_or("Missing command")?;
     let observe_only = matches!(command, Command::Bench { gui: false, .. });
-    let attached = if observe_only {
+    let attached = if shared.is_some() {
+        shared
+    } else if observe_only {
         None
     } else {
         IpcHost::attach(Arc::new(LocalIpcClient::connect_default())).await?
@@ -1199,6 +1276,7 @@ fn dispatch(mut cli: Cli) -> Result<(), Error> {
     if let Some(Command::Mcp {
         print_config: true,
         headless,
+        shared,
     }) = cli.command
     {
         #[cfg(target_os = "linux")]
@@ -1216,6 +1294,9 @@ fn dispatch(mut cli: Cli) -> Result<(), Error> {
         ];
         if headless {
             command.push(PathBuf::from("--headless"));
+        }
+        if shared {
+            command.push(PathBuf::from("--shared"));
         }
         // The MCP client starts the server later, with its own environment. A
         // session chosen here must travel with the command, or a mixed desktop
@@ -1335,6 +1416,7 @@ mod tests {
         let mcp = Command::Mcp {
             print_config: false,
             headless: false,
+            shared: false,
         };
         let run = Command::Run {
             prompt: None,

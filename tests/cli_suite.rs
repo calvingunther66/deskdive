@@ -24,7 +24,7 @@ fn help_describes_all_four_commands_and_their_options() {
         ),
         (
             vec!["mcp", "--help"],
-            vec!["--config", "--print-config", "--headless"],
+            vec!["--config", "--print-config", "--headless", "--shared"],
         ),
     ] {
         let output = Command::new(BIN).args(&args).output().unwrap();
@@ -94,6 +94,36 @@ fn printed_mcp_config_preserves_headless_without_starting_a_session() {
     assert_eq!(
         config["mcp"]["servers"]["deskdive"]["command"],
         serde_json::json!([std::fs::canonicalize(BIN).unwrap(), "mcp", "--headless"])
+    );
+}
+
+#[test]
+fn printed_mcp_config_preserves_shared_which_excludes_headless() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        Command::new(BIN)
+            .args(args)
+            .env("HOME", dir.path())
+            .env("USERPROFILE", dir.path())
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
+            .env_remove("DESKDIVE_SESSION")
+            .output()
+            .unwrap()
+    };
+    let output = run(&["mcp", "--shared", "--print-config"]);
+    assert!(output.status.success(), "{output:?}");
+    let config: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        config["mcp"]["servers"]["deskdive"]["command"],
+        serde_json::json!([std::fs::canonicalize(BIN).unwrap(), "mcp", "--shared"])
+    );
+    // Printing must not start the daemon.
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    // The daemon owns the HUD, so a client cannot hide it.
+    assert_eq!(
+        run(&["mcp", "--shared", "--headless"]).status.code(),
+        Some(2)
     );
 }
 

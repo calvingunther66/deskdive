@@ -20,7 +20,7 @@ use crate::{
         SubmitReply,
     },
     overlay::OverlayShape,
-    ui_copy::ERR_MCP_BLOCKED,
+    ui_copy::{ERR_MCP_BLOCKED, MCP_START_REQUESTED},
 };
 
 #[derive(Debug, Error)]
@@ -265,9 +265,9 @@ fn tools() -> Value {
             },"additionalProperties":false}},
         {"name":"overlay_annotate","description":"Append shapes on the captured desktop, including in Guide. An empty list clears the canvas. Unavailable during review.","inputSchema":{
             "type":"object","properties":{"envelope":envelope,"base_revision":number,"shapes":{"type":"array","items":shape}},"required":["shapes"],"additionalProperties":false}},
-        {"name":"session_status","description":"Read the current session state and revision counters.","inputSchema":empty},
-        {"name":"session_resume","description":"Check whether local control has resumed. This read-only check cannot clear a pause, stop, edit or pending review.","inputSchema":empty},
-        {"name":"session_stop","description":"Stop automation, release held input and flush audio.","inputSchema":empty}
+        {"name":"session_status","description":"Read the current session state and revision counters. If the state is terminated, the person pressed Stop: when they ask for the desktop again, call desktop_observe once to request a new session.","inputSchema":empty},
+        {"name":"session_resume","description":"Check whether local control has resumed. This read-only check cannot clear a pause, stop, edit or pending review. After a stop, call desktop_observe to request a new session.","inputSchema":empty},
+        {"name":"session_stop","description":"Stop automation, release held input and flush audio. Use it only to halt a session, not to finish a task: afterwards someone at the computer must allow the next session.","inputSchema":empty}
     ])
 }
 
@@ -422,7 +422,9 @@ async fn call(
     }
 
     let status = host.status().await.map_err(host_error)?;
-    if control::blocked(status.state) {
+    // After a stop, a look is also the request for a new session.
+    let asks = name == "desktop_observe" && status.state == SessionState::Terminated;
+    if control::blocked(status.state) && !asks {
         return Err(blocked(status.state));
     }
     let implicit = || {
@@ -450,8 +452,15 @@ async fn call(
             return match host
                 .observe_since(capture, request.roi, since)
                 .await
-                .map_err(host_error)?
-            {
+                .map_err(|err| match err {
+                    HostError::Blocked(state @ SessionState::Terminated) => {
+                        let mut error = blocked(state);
+                        let message = error["message"].as_str().unwrap();
+                        error["message"] = json!(format!("{message} {MCP_START_REQUESTED}"));
+                        error
+                    }
+                    err => host_error(err),
+                })? {
                 ObserveResult::Full(mut obs) => {
                     let id = obs.observation_id;
                     let token = obs.take_observe_token();

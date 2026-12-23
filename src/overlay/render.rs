@@ -1102,6 +1102,15 @@ impl Renderer {
                     pencil(&mut p, r.x as f32 + r.width as f32 / 2., center);
                 }
             }
+            if let Some(r) = layout.resume {
+                let cx = r.x as f32 + r.width as f32 / 2.;
+                let mut triangle = PathBuilder::new();
+                triangle.move_to(cx - 4. * s, center - 6. * s);
+                triangle.line_to(cx + 6. * s, center);
+                triangle.line_to(cx - 4. * s, center + 6. * s);
+                triangle.close();
+                fill(&mut p, &triangle.finish().unwrap(), INK);
+            }
             let key = match state {
                 PillState::Listening if layout.muted => {
                     segment(&mut p, (x, y - 6. * s), (x, y + 1. * s), MUTED, 4.);
@@ -1149,16 +1158,6 @@ impl Renderer {
                             AMBER,
                             3.,
                         );
-                    }
-                    if let Some(r) = layout.resume {
-                        let cx = r.x as f32 + r.width as f32 / 2.;
-                        let y = center;
-                        let mut triangle = PathBuilder::new();
-                        triangle.move_to(cx - 4. * s, y - 6. * s);
-                        triangle.line_to(cx + 6. * s, y);
-                        triangle.line_to(cx - 4. * s, y + 6. * s);
-                        triangle.close();
-                        fill(&mut p, &triangle.finish().unwrap(), INK);
                     }
                     StatusPausedShort
                 }
@@ -1249,7 +1248,7 @@ impl Renderer {
             self.text(
                 &mut p,
                 label,
-                c.text(BtnStop),
+                c.text(super::layout::stop_label(state)),
                 if glass {
                     INK
                 } else {

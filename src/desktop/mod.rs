@@ -56,6 +56,23 @@ pub fn desktop_for(
     }
 }
 
+/// Prompt for missing system permissions and return their names in System Settings.
+pub fn request_access() -> Vec<&'static str> {
+    #[cfg(target_os = "macos")]
+    return macos::request_access();
+    #[cfg(not(target_os = "macos"))]
+    vec![]
+}
+
+/// Resolve once Accessibility is allowed. The desktop reads its permissions only
+/// at startup, so a daemon has to start again to use the new one.
+pub async fn accessibility_granted() {
+    #[cfg(target_os = "macos")]
+    while !macos::accessibility_allowed() {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
+}
+
 /// A missing display is a real initialization error. Headless clients can opt
 /// into FakeDesktop explicitly without mistaking simulated actions for real ones.
 ///

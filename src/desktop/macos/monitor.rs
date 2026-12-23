@@ -185,7 +185,11 @@ pub(super) fn events(
         }));
     }
     // Install the tap before the first action can post an event.
-    let _ = installed.recv();
+    if installed.recv().is_err() {
+        // Report this before the caller can act without a watcher.
+        let error = DesktopError::Unavailable("CGEventTapCreate".into());
+        return Box::pin(futures::stream::once(async move { Err(error) }));
+    }
     Box::pin(futures::stream::unfold(rx, |mut rx| async move {
         rx.recv().await.map(|event| (event, rx))
     }))

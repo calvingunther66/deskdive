@@ -3985,6 +3985,16 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Защищенный или недоверенный ввод текста заблокирован.",
             "Geschützte oder nicht vertrauenswürdige Texteingabe blockiert.",
         ],
+        StartRequested => [
+            "Allow a new session?",
+            "允许新会话？",
+            "新しいセッションを許可しますか？",
+            "새 세션을 허용할까요?",
+            "¿Permitir una nueva sesión?",
+            "Permitir uma nova sessão?",
+            "Разрешить новый сеанс?",
+            "Neue Sitzung erlauben?",
+        ],
         PointingActive => [
             "Pointing (F8 held)",
             "指点中（按住 F8）",
@@ -7889,6 +7899,16 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "A entrada de texto protegida ou nao confiavel foi bloqueada.",
             "Zashchishchennyi ili nedoverennyi vvod teksta zablokirovan.",
             "Geschuetzte oder nicht vertrauenswuerdige Texteingabe blockiert.",
+        ],
+        StartRequested => [
+            "Allow a new session?",
+            "Yunxu xin huihua?",
+            "Atarashii sesshon wo kyoka shimasu ka?",
+            "Sae sesyeoneul heoyonghalkkayo?",
+            "Permitir una nueva sesion?",
+            "Permitir uma nova sessao?",
+            "Razreshit novyi seans?",
+            "Neue Sitzung erlauben?",
         ],
         PointingActive => [
             "Pointing (F8 held)",
