@@ -25,6 +25,9 @@ use crate::{
 };
 
 pub const IPC_CLIENT_TIMEOUT: Duration = Duration::from_secs(15);
+/// Longer than the daemon's default limit on one action, so a slow action ends
+/// with its real outcome instead of an unknown one.
+const SUBMIT_TIMEOUT: Duration = Duration::from_secs(75);
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -61,6 +64,12 @@ pub enum IpcRequest {
         update: Update,
         #[serde(default)]
         owner: Option<GrantOwner>,
+    },
+    /// Label an observation or action with the client's own name. Only for
+    /// daemons that report `names_clients`. The name grants nothing.
+    As {
+        client: String,
+        request: Box<IpcRequest>,
     },
     SubmitCapabilities,
     SubmitWithOptions {
@@ -116,6 +125,43 @@ pub enum IpcRequest {
     RecordStop,
     RecordStatus,
     Shutdown,
+}
+
+impl IpcRequest {
+    pub(crate) fn takes_control(&self) -> bool {
+        matches!(
+            self,
+            Self::Prompt { .. } | Self::Submit { .. } | Self::SubmitWithOptions { .. }
+        )
+    }
+
+    pub(crate) fn can_name_client(&self) -> bool {
+        matches!(
+            self,
+            Self::Observe(_)
+                | Self::ObserveRoi { .. }
+                | Self::ObserveSince { .. }
+                | Self::Submit { .. }
+                | Self::SubmitWithOptions { .. }
+        )
+    }
+
+    fn waits(&self) -> bool {
+        match self {
+            Self::As { request, .. } => request.waits(),
+            Self::Submit { update, .. } | Self::SubmitWithOptions { update, .. } => {
+                matches!(update, Update::Ready(crate::control::Action::Wait(_)))
+            }
+            _ => false,
+        }
+    }
+
+    fn submits(&self) -> bool {
+        match self {
+            Self::As { request, .. } => request.submits(),
+            _ => matches!(self, Self::Submit { .. } | Self::SubmitWithOptions { .. }),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -207,6 +253,7 @@ pub fn default_ipc_endpoint() -> PathBuf {
 pub struct LocalIpcClient {
     endpoint: PathBuf,
     timeout: Duration,
+    submit_timeout: Duration,
 }
 
 impl LocalIpcClient {
@@ -214,11 +261,13 @@ impl LocalIpcClient {
         Self {
             endpoint: endpoint.into(),
             timeout: IPC_CLIENT_TIMEOUT,
+            submit_timeout: SUBMIT_TIMEOUT,
         }
     }
 
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
+        self.submit_timeout = timeout;
         self
     }
 
@@ -244,7 +293,12 @@ impl LocalIpcClient {
 impl DaemonIpc for LocalIpcClient {
     fn request(&self, request: IpcRequest) -> BoxFuture<'_, io::Result<IpcResponse>> {
         Box::pin(async move {
-            tokio::time::timeout(self.timeout, async {
+            let timeout = if request.submits() {
+                self.submit_timeout
+            } else {
+                self.timeout
+            };
+            tokio::time::timeout(timeout, async {
                 if !matches!(request, IpcRequest::StatusCurrent) {
                     return self.exchange(request).await;
                 }
@@ -384,10 +438,16 @@ async fn serve(
     // Keep the original v2 status shape and locale subset for legacy readers.
     let legacy_status_client = matches!(request, IpcRequest::Status);
     let shutdown = matches!(request, IpcRequest::Shutdown);
-    let mut response = server.request(request).await;
+    let waits = request.waits();
+    let mut response = tokio::select! {
+        response = server.request(request) => response,
+        // Nothing more is due from the client, so this means that it left.
+        _ = stream.read_u8(), if waits => return Ok(()),
+    };
     if legacy_status_client && let IpcResponse::Status(status) = &mut response {
         status.settings.locale = status.settings.legacy_locale();
         status.still_export = None;
+        status.process = None;
     }
     let result = send(&mut stream, &response, MAX_RESPONSE).await;
     if shutdown && response == IpcResponse::Accepted {

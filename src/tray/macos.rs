@@ -46,6 +46,14 @@ fn helmet() -> [u8; 36 * 36 * 4] {
 
 const START_RECORDING: isize = 4;
 const STOP_RECORDING: isize = 5;
+#[cfg(target_os = "macos")]
+const PAUSE: isize = 6;
+#[cfg(target_os = "macos")]
+const STOP: isize = 7;
+#[cfg(target_os = "macos")]
+const ALLOW_SCREEN: isize = 8;
+#[cfg(target_os = "macos")]
+const ALLOW_ACCESS: isize = 9;
 
 pub(crate) fn recording_entry(
     panel: &crate::overlay::panel::QuickPanel,
@@ -113,6 +121,11 @@ mod tests {
 #[cfg(target_os = "macos")]
 mod native {
     use crate::{
+        control::SessionState,
+        daemon::{
+            SystemAccess,
+            lifecycle::{ACCESSIBILITY_SETTINGS, SCREEN_RECORDING_SETTINGS},
+        },
         desktop::macos::objc::{Id, NO, ObjcBool, YES, class, msg, rgba_bitmap, sel_registerName},
         i18n::{I18nCatalog, MsgKey},
         overlay::{
@@ -268,8 +281,28 @@ mod native {
         }
     }
 
+    /// Show the setting, and the file to drag into its list if it is missing there.
+    fn open_settings(pane: &'static str) {
+        std::thread::spawn(move || {
+            let open = |args: &[&std::ffi::OsStr]| {
+                let _ = std::process::Command::new("/usr/bin/open")
+                    .args(args)
+                    .status();
+            };
+            if let Ok(exe) = std::env::current_exe() {
+                open(&["-R".as_ref(), exe.as_os_str()]);
+            }
+            open(&[pane.as_ref()]);
+        });
+    }
+
     extern "C" fn perform(target: Id, _cmd: Id, sender: Id) {
         let tag = unsafe { msg!(sender, c"tag", isize) };
+        match tag {
+            super::ALLOW_SCREEN => return open_settings(SCREEN_RECORDING_SETTINGS),
+            super::ALLOW_ACCESS => return open_settings(ACCESSIBILITY_SETTINGS),
+            _ => {}
+        }
         let popup = ITEMS.with(|items| {
             let items = items.try_borrow().ok()?;
             let item = items.values().find(|item| item.target == target)?;
@@ -286,6 +319,8 @@ mod native {
                 2 => PanelAction::Quit,
                 super::START_RECORDING => PanelAction::StartRecording,
                 super::STOP_RECORDING => PanelAction::StopRecording,
+                super::PAUSE => PanelAction::Pause,
+                super::STOP => PanelAction::Stop,
                 3 => {
                     let (session_id, timestamp_ms) = (*item.replay.borrow())?;
                     PanelAction::ReplayHistory {
@@ -364,6 +399,38 @@ mod native {
         }
     }
 
+    /// Menu entries by tag, in the groups that separators divide.
+    fn groups(panel: &QuickPanel, has_replay: bool) -> Vec<Vec<(isize, &'static str)>> {
+        let catalog = I18nCatalog::new(panel.settings.locale);
+        let t = |key| catalog.text(key);
+        let state = panel.session_state.unwrap_or(SessionState::Ready);
+        let mut session = vec![];
+        if !matches!(
+            state,
+            SessionState::Paused | SessionState::Terminated | SessionState::Editing
+        ) {
+            session.push((super::PAUSE, t(MsgKey::BtnPause)));
+            session.push((super::STOP, t(MsgKey::BtnStop)));
+        }
+        let mut access = vec![];
+        if let Some(allowed) = SystemAccess::current() {
+            if !allowed.screen_recording {
+                access.push((super::ALLOW_SCREEN, t(MsgKey::TrayAllowScreen)));
+            }
+            if !allowed.accessibility {
+                access.push((super::ALLOW_ACCESS, t(MsgKey::TrayAllowAccess)));
+            }
+        }
+        let mut tools = vec![(0, t(MsgKey::PanelTitle)), (1, t(MsgKey::PanelOpenConsole))];
+        if has_replay {
+            tools.push((3, t(MsgKey::BtnReplay)));
+        }
+        tools.extend(super::recording_entry(panel));
+        let mut groups = vec![session, access, tools, vec![(2, t(MsgKey::PanelQuit))]];
+        groups.retain(|group| !group.is_empty());
+        groups
+    }
+
     impl Item {
         fn attach(
             actions: broadcast::Sender<PanelAction>,
@@ -402,48 +469,53 @@ mod native {
         }
 
         fn menu(&self, panel: &QuickPanel, has_replay: bool) {
-            let catalog = I18nCatalog::new(panel.settings.locale);
             unsafe {
                 let menu = msg!(class(c"NSMenu"), c"new", Id);
                 if menu.is_null() {
                     return;
                 }
                 msg!(menu, c"autorelease", Id);
-                let empty = msg!(class(c"NSString"), c"string", Id);
-                let mut entries = vec![
-                    (0isize, catalog.text(MsgKey::PanelTitle)),
-                    (1, catalog.text(MsgKey::PanelOpenConsole)),
-                    (2, catalog.text(MsgKey::PanelQuit)),
-                ];
-                if has_replay {
-                    entries.insert(2, (3, catalog.text(MsgKey::BtnReplay)));
-                }
-                if let Some(recording) = super::recording_entry(panel) {
-                    entries.insert(entries.len() - 1, recording);
-                }
-                for (tag, label) in entries {
-                    let Ok(title) = CString::new(label) else {
-                        return;
-                    };
-                    let title = msg!(class(c"NSString"), c"stringWithUTF8String:", Id, *const c_char => title.as_ptr());
-                    if title.is_null() || empty.is_null() {
-                        return;
+                let string = |text: &str| {
+                    CString::new(text).map_or(null_mut(), |text| {
+                        msg!(class(c"NSString"), c"stringWithUTF8String:", Id, *const c_char => text.as_ptr())
+                    })
+                };
+                let status = format!("DeskDive · {}", panel.tray_tooltip());
+                for (i, group) in groups(panel, has_replay).into_iter().enumerate() {
+                    if i > 0 {
+                        msg!(menu, c"addItem:", (), Id => msg!(class(c"NSMenuItem"), c"separatorItem", Id));
+                    } else {
+                        let title = string(&status);
+                        if title.is_null() {
+                            return;
+                        }
+                        // Without an action AppKit shows it dimmed.
+                        msg!(menu, c"addItemWithTitle:action:keyEquivalent:", Id,
+                            Id => title, Id => null_mut(), Id => string(""));
                     }
-                    let entry = msg!(menu, c"addItemWithTitle:action:keyEquivalent:", Id,
-                        Id => title,
-                        Id => sel_registerName(c"performAction:".as_ptr()),
-                        Id => empty);
-                    msg!(entry, c"setTarget:", (), Id => self.target);
-                    msg!(entry, c"setTag:", (), isize => tag);
+                    for (tag, label) in group {
+                        let (title, key) = (string(label), string(if tag == 2 { "q" } else { "" }));
+                        if title.is_null() || key.is_null() {
+                            return;
+                        }
+                        let entry = msg!(menu, c"addItemWithTitle:action:keyEquivalent:", Id,
+                            Id => title,
+                            Id => sel_registerName(c"performAction:".as_ptr()),
+                            Id => key);
+                        msg!(entry, c"setTarget:", (), Id => self.target);
+                        msg!(entry, c"setTag:", (), isize => tag);
+                    }
                 }
                 let previous = self.menu.replace(msg!(menu, c"retain", Id));
                 if !previous.is_null() {
                     msg!(previous, c"release", ());
                 }
-                if let Ok(text) = CString::new(panel.tray_tooltip()) {
+                let label = string(&status);
+                if !label.is_null() {
                     let button = msg!(self.status, c"button", Id);
-                    let tooltip = msg!(class(c"NSString"),c"stringWithUTF8String:",Id,*const c_char=>text.as_ptr());
-                    msg!(button,c"setToolTip:",(),Id=>tooltip);
+                    msg!(button, c"setToolTip:", (), Id => label);
+                    // The icon alone tells VoiceOver nothing.
+                    msg!(button, c"setAccessibilityLabel:", (), Id => label);
                 }
             }
         }
@@ -464,6 +536,32 @@ mod native {
                 msg!(self.status, c"release", ());
                 msg!(self.target, c"release", ());
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn the_menu_offers_stop_only_while_it_would_change_something() {
+            let tags = |state| {
+                let panel = QuickPanel {
+                    session_state: Some(state),
+                    ..Default::default()
+                };
+                let groups = groups(&panel, false);
+                assert_eq!(
+                    groups.last().unwrap()[0].0,
+                    2,
+                    "quit stands alone at the end"
+                );
+                groups.concat().into_iter().map(|e| e.0).collect::<Vec<_>>()
+            };
+            assert!(tags(SessionState::Running).contains(&super::super::STOP));
+            assert!(tags(SessionState::Ready).contains(&super::super::STOP));
+            assert!(!tags(SessionState::Terminated).contains(&super::super::STOP));
+            assert!(!tags(SessionState::Paused).contains(&super::super::PAUSE));
         }
     }
 }

@@ -210,6 +210,8 @@ fn screenshots(
     let message = match (status, failed_display) {
         (i64::MIN, _) => "ScreenCaptureKit: incomplete HUD window exclusion".into(),
         (0, 0) => return Ok(()),
+        // ETIMEDOUT from the bridge.
+        (60, _) => "ScreenCaptureKit did not answer within 3 seconds (error 60)".into(),
         (status, 0) => format!("ScreenCaptureKit capture (error {status})"),
         (status, display) => format!("ScreenCaptureKit display {display} (error {status})"),
     };
@@ -238,9 +240,51 @@ pub(crate) fn capture_capabilities() -> (bool, bool) {
     (direct, filtered)
 }
 
+unsafe extern "C" {
+    fn CGSessionCopyCurrentDictionary() -> CFRef;
+    fn CGDisplayIsAsleep(display: u32) -> u32;
+}
+
+/// Behind the lock screen, or while another user has the screen, captures show
+/// nothing useful and input reaches nobody.
+pub(super) fn session_ready() -> Result<(), DesktopError> {
+    let session = unsafe { CGSessionCopyCurrentDictionary() };
+    // A process outside a login session has none. It fails on its own later.
+    if session.is_null() {
+        return Ok(());
+    }
+    let session = OwnedCF(session);
+    let flag = |name: &CStr| unsafe {
+        let key = CFStringCreateWithCString(std::ptr::null(), name.as_ptr(), UTF8);
+        if key.is_null() {
+            return None;
+        }
+        let key = OwnedCF(key);
+        let value = CFDictionaryGetValue(session.0, key.0);
+        (!value.is_null()).then(|| CFEqual(value, kCFBooleanTrue) != 0)
+    };
+    let reason = if flag(c"kCGSSessionOnConsoleKey") == Some(false) {
+        "Another user has the screen. Switch back to continue"
+    } else if flag(c"CGSSessionScreenIsLocked") == Some(true) {
+        "The Mac is locked. Unlock it to continue"
+    } else {
+        return Ok(());
+    };
+    Err(DesktopError::Unavailable(reason.into()))
+}
+
 pub(super) fn capture(screens: &[Screen], bounds: Rect) -> Result<RgbaImage, DesktopError> {
     let check_access = || require_permission(ScreenCaptureAccess.preflight(), "Screen Recording");
     check_access()?;
+    session_ready()?;
+    let mut shown = screens
+        .iter()
+        .filter(|s| bounds.contains(s.pixels.x, s.pixels.y));
+    if shown.any(|s| unsafe { CGDisplayIsAsleep(s.id) } != 0) {
+        return Err(DesktopError::Unavailable(
+            "The display is asleep. Wake it to continue".into(),
+        ));
+    }
     let before =
         HUD.lock().unwrap().snapshot().ok_or_else(|| {
             DesktopError::Backend("HUD window IDs unavailable for capture".into())

@@ -35,6 +35,12 @@ impl Owner {
     pub(super) fn require_monitor(&self) -> Result<(), ControlError> {
         let acting = self.config.execution_mode <= ExecutionMode::StepConfirm
             && self.desktop.capabilities().input_injection;
+        if self.monitor == MonitorState::AwaitingPhysicalInput {
+            return Err(DesktopError::Unavailable(
+                "Physical input monitor restarted. Move the mouse, then resume again".into(),
+            )
+            .into());
+        }
         if self.monitor != MonitorState::Healthy || (acting && !self.intervention_available()) {
             return Err(
                 DesktopError::Unavailable("Physical input monitor unavailable".into()).into(),
@@ -145,6 +151,7 @@ impl Owner {
             self.status.state = Ready;
             self.status.pause_cause = None;
             self.start_asked = false;
+            self.resume_by = None;
             self.listen();
             self.present().await?;
         }
@@ -231,6 +238,7 @@ impl Owner {
         self.clear_playback();
         self.hud_command = None;
         self.instant_turn = false;
+        self.acted = None;
         self.takeover_until = None;
         self.status.generation_id += 1;
     }
@@ -288,6 +296,7 @@ impl Owner {
         self.status.scene_revision += 1;
         self.status.state = state;
         self.start_asked = false;
+        self.resume_by = None;
         if state == Terminated {
             self.stopped_at = Some(tokio::time::Instant::now());
         }
@@ -297,6 +306,10 @@ impl Owner {
         self.status.review_id = None;
         self.still_notice = None;
         if let Some(pending) = &self.pending {
+            self.status.last_review = Some(LastReview {
+                id: pending.prompt.review_id,
+                result: ReviewResult::Cancelled,
+            });
             if let Some(lease) = pending.grant {
                 self.authority.release(lease.id);
             }
@@ -343,6 +356,7 @@ impl Owner {
         // the backend lock that release_all_inputs needs. A hidden HUD also
         // needs its paired restore before we present the new state.
         let job = self.job.take();
+        self.observing = false;
         let (drained, released, flushed) = tokio::join!(
             async move {
                 match job {

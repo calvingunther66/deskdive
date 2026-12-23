@@ -111,14 +111,22 @@ pub(super) struct Owner {
     /// Nobody uses the desktop, so its input is not being watched.
     watch_resting: bool,
     last_active: tokio::time::Instant,
+    /// A Resume click that waits for the restarted input monitor.
+    resume_by: Option<Instant>,
     input_use: InputUse,
+    /// When the pointer last moved, and its net movement since it last rested.
+    drift: Option<(Instant, f64, f64)>,
     review_ctrl: bool,
     status: ControlStatus,
     events: broadcast::Sender<SessionEvent>,
     job: Option<Job>,
+    /// The job only looks at the desktop, so there is nothing to take over.
+    observing: bool,
     browser_check: Option<BrowserCheck>,
     last: Option<Observation>,
     client_observation: Option<Observation>,
+    /// The image an MCP client acted on, and the observation its action left.
+    acted: Option<(u64, Option<u64>)>,
     capture_request: CaptureRequest,
     token: CancellationToken,
     config: ControlConfig,
@@ -219,7 +227,9 @@ impl Owner {
             monitor: MonitorState::Healthy,
             watch_resting: false,
             last_active: tokio::time::Instant::now(),
+            resume_by: None,
             input_use: InputUse::Free,
+            drift: None,
             review_ctrl: false,
             events,
             status: ControlStatus {
@@ -233,12 +243,15 @@ impl Owner {
                 execution_epoch: ExecutionEpoch(1),
                 grant_owner: None,
                 pause_cause: None,
+                last_review: None,
             },
             token: CancellationToken::new(),
             job: None,
+            observing: false,
             browser_check: None,
             last: None,
             client_observation: None,
+            acted: None,
             capture_request: config.capture.clone(),
             brain_timeout: models.brain.turn_timeout().unwrap_or(config.model_timeout),
             config,
@@ -363,7 +376,7 @@ impl Owner {
                             && event.source == InputSource::Physical
                             && self.intervention_available()
                         {
-                            self.monitor = MonitorState::Healthy;
+                            self.monitor_proved(&event).await;
                         }
                         self.input(event).await;
                     }
@@ -399,11 +412,11 @@ impl Owner {
                 }
                 Some(action) = panel.next(), if self.runtime.handle_panel_locally => {
                     self.watch_input(&mut inputs).await;
-                    self.handle_panel_action(action).await;
+                    self.handle_panel_action(action, &mut inputs).await;
                 }
                 Some(action) = tray_actions.next(), if self.runtime.handle_panel_locally => {
                     self.watch_input(&mut inputs).await;
-                    self.handle_panel_action(action).await;
+                    self.handle_panel_action(action, &mut inputs).await;
                 }
                 res = tray_avail.changed(), if watch_tray && self.runtime.handle_panel_locally => match res {
                     Ok(()) => self.overlay.set_tray_availability(*tray_avail.borrow_and_update()),
@@ -431,6 +444,7 @@ impl Owner {
                         let work = *work;
                         self.record_work(&work);
                         self.job = None;
+                        self.observing = false;
                         self.last_active = tokio::time::Instant::now();
                         if self.input_use == InputUse::Actuating { self.input_use = InputUse::Free; }
                         self.active_command = None;
@@ -449,7 +463,7 @@ impl Owner {
                             let _ = reply.send(Err(error));
                             continue;
                         }
-                        if let Some(current) = &work.last {
+                        if let Some(current) = work.last.as_ref().filter(|o| !o.frame.is_empty()) {
                             let settled = self.progress.captured(current);
                             // A deferred action consumes its next sample above. An
                             // automatic frame is a baseline only while it is current.
@@ -459,6 +473,7 @@ impl Owner {
                                         self.status.observation_id == Some(last.observation_id)
                                     })
                                 })
+                                && !previous.frame.is_empty()
                             {
                                 self.progress.observe(previous, current);
                             }
@@ -513,6 +528,7 @@ impl Owner {
                         let reply = Destination {
                             queued: queued_at.elapsed(),
                             options,
+                            seen: envelope.observation_id.filter(|_| owner == Some(GrantOwner::Mcp)),
                             grant,
                             caller: Some(reply),
                             ..Destination::new(self.proposal_origin())
@@ -529,6 +545,7 @@ impl Owner {
                             continue;
                         }
                         let mut work = self.client_work();
+                        self.observing = true;
                         self.job = Some(Box::pin(async move {
                             let result = work.capture(request).await.and_then(|frame| {
                                 let bounds = frame.bounds;
@@ -569,6 +586,7 @@ impl Owner {
                 _ = tokio::time::sleep(Duration::from_millis(50)), if draining_audio => {}
                 _ = async { tokio::time::sleep_until(rest_at.unwrap()).await }, if rest_at.is_some() => {
                     self.watch_resting = true;
+                    self.release_frames();
                     inputs = Box::pin(futures::stream::pending());
                 }
             }
@@ -628,13 +646,11 @@ impl Owner {
                 let _ = reply.send(self.begin_edit().await);
             }
             Control::ReconnectMonitor(reply) => {
-                if self.monitor == MonitorState::Failed {
-                    *inputs = self.desktop.events();
-                    self.monitor = MonitorState::AwaitingPhysicalInput;
-                }
+                self.reconnect_monitor(inputs);
                 let _ = reply.send(Ok(()));
             }
             Control::Resume(reply) => {
+                self.reconnect_monitor(inputs);
                 let _ = reply.send(self.resume().await);
             }
             Control::Interrupt(envelope, update, reply) => {
@@ -721,13 +737,10 @@ impl Owner {
                 }
             }
             OverlayEvent::ResumeClicked => {
-                if self.monitor == MonitorState::Failed {
-                    *inputs = self.desktop.events();
-                    self.monitor = MonitorState::AwaitingPhysicalInput;
-                    return;
-                }
                 if matches!(self.status.state, Paused | Editing) || self.start_asked {
-                    let _ = self.resume().await;
+                    self.resume_clicked(inputs).await;
+                } else {
+                    self.reconnect_monitor(inputs);
                 }
             }
             OverlayEvent::ConfirmClicked(click) => {
@@ -786,7 +799,11 @@ impl Owner {
         self.overlay.set_quick_panel(panel);
     }
 
-    async fn handle_panel_action(&mut self, action: crate::overlay::panel::PanelAction) {
+    async fn handle_panel_action(
+        &mut self,
+        action: crate::overlay::panel::PanelAction,
+        inputs: &mut BoxStream<'static, Result<InputEvent, DesktopError>>,
+    ) {
         use crate::overlay::panel::PanelAction::*;
         match action {
             TogglePanel => {
@@ -799,9 +816,7 @@ impl Owner {
                 }
             }
             StartRecording | StopRecording => return,
-            Resume => {
-                let _ = self.resume().await;
-            }
+            Resume => self.resume_clicked(inputs).await,
             Stop | Quit => {
                 let _ = self.interrupt(Terminated).await;
             }
@@ -1035,6 +1050,7 @@ impl Owner {
                 self.rechecked(approval, result).await;
             }
             Completion::Submitted(reply, approval, progress, result) => {
+                self.acted = reply.seen.map(|seen| (seen, self.local_observation_id()));
                 if reply.still {
                     let notice = if matches!(result, Ok(ResultMsg::StillExported { .. })) {
                         StillExportNotice::Saved
@@ -1185,6 +1201,7 @@ impl Owner {
         envelope: &Envelope,
         update: &Update,
         from_brain: bool,
+        seen: Option<u64>,
     ) -> Option<Result<ResultMsg, ControlError>> {
         let status = &self.status;
         if envelope.session_id != status.session_id
@@ -1219,8 +1236,12 @@ impl Owner {
         } else {
             self.local_observation_id()
         };
+        // Only this client's own steps came after the image it saw. Keys and
+        // text use no coordinates from that image, so they can follow on.
+        let follows_own_step = seen.is_some_and(|id| self.acted == Some((id, expected)))
+            && !admission::uses_frame_coordinates(update);
         let stale = match envelope.observation_id {
-            Some(id) => Some(id) != expected && !cancels_reviewed,
+            Some(id) => Some(id) != expected && !cancels_reviewed && !follows_own_step,
             None => from_brain && admission::uses_frame_coordinates(update),
         };
         if stale {
@@ -1247,8 +1268,12 @@ impl Owner {
         if !caps.input_injection {
             return Some(
                 DesktopError::Unavailable(
-                    "Input control is not available on this desktop. It can be observed only"
-                        .into(),
+                    if cfg!(target_os = "macos") {
+                        "Allow Accessibility for deskdive in System Settings > Privacy & Security. Until then the desktop can be observed only"
+                    } else {
+                        "Input control is not available on this desktop. It can be observed only"
+                    }
+                    .into(),
                 )
                 .into(),
             );
@@ -1285,7 +1310,7 @@ impl Owner {
     async fn submit(&mut self, envelope: Envelope, update: Update, mut reply: Destination) {
         reply.still = ControlValidation::still_request(&update);
         let from_brain = reply.caller.is_none() && !self.instant_turn && self.dialogue.is_some();
-        if let Some(rejected) = self.reject(&envelope, &update, from_brain) {
+        if let Some(rejected) = self.reject(&envelope, &update, from_brain, reply.seen) {
             self.respond(reply, rejected);
             return;
         }
@@ -1580,9 +1605,19 @@ impl Owner {
                 } else {
                     None
                 };
-                let result = work
-                    .execute(update, instant, pin.as_ref(), before.as_mut())
-                    .await?;
+                // A wait holds up every other request, so it ends when the client
+                // that wanted it goes. Started input always runs to its end.
+                let abandoned = async {
+                    match reply.caller.as_mut() {
+                        Some(caller) if waits => caller.closed().await,
+                        _ => std::future::pending().await,
+                    }
+                };
+                let result = tokio::select! {
+                    biased;
+                    result = work.execute(update, instant, pin.as_ref(), before.as_mut()) => result?,
+                    () = abandoned => return Err(ModelError::Cancelled.into()),
+                };
                 if instant {
                     work.last = None;
                     return Ok(result);

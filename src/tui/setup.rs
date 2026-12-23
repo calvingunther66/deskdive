@@ -144,10 +144,9 @@ impl Wizard {
         self.form = Some(form)
     }
     pub(super) fn paste(&mut self, text: &str) {
-        if self.step == Step::Model
-            && let Some(form) = &mut self.form
-        {
-            form.paste(text)
+        if self.step == Step::Model {
+            let editor = self.form.as_mut().and_then(ProviderForm::editor);
+            self.notice = paste(editor, text);
         }
     }
     pub fn handle(&mut self, key: KeyCode) -> WizardAction {
@@ -356,7 +355,8 @@ impl Wizard {
         } else if !notice.is_empty() {
             ui.safe(notice)
         } else {
-            self.checks.lines(ui).join("   /   ")
+            let lines = self.checks.lines(ui).into_iter().map(|(line, _)| line);
+            lines.collect::<Vec<_>>().join("   /   ")
         };
         let header = Line::styled(
             format!("{}    {}/3", t(K::SetupTitle), self.step as usize + 1),

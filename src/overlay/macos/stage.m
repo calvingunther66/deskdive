@@ -12,6 +12,7 @@ enum { CUE_OFF = 0, CUE_HELD = 1, CUE_ACTIVE = 2 };
 
 static const CGFloat GLOW_RADIUS = 12, GLOW_SPREAD = 56;
 static const CGFloat RIPPLE_RADIUS = 24;
+static const CFTimeInterval GLIDE = 0.015, SETTLE = 0.1, FADE = 0.15;
 
 static CGColorRef orange(CGFloat alpha) {
     return [NSColor colorWithSRGBRed:1 green:107 / 255. blue:44 / 255. alpha:alpha].CGColor;
@@ -136,11 +137,12 @@ static CALayer *arrow_layer(CGFloat scale) {
     CALayer *_glow, *_pointer, *_arrow;
     CGFloat _scale;
     int _cue;
-    BOOL _yielded;
+    BOOL _yielded, _paused;
     int64_t _marker;
     CGPoint _at;
-    CFTimeInterval _last;
+    CFTimeInterval _last, _moved;
     id _ticker, _monitor;
+    NSTimer *_watch;
 }
 
 - (instancetype)initWithFrame:(NSRect)frame marker:(int64_t)marker {
@@ -211,13 +213,15 @@ static CALayer *arrow_layer(CGFloat scale) {
     } else {
         if (cue == CUE_ACTIVE) _yielded = NO;
         if (before == CUE_OFF) [self start];
+        [self resume];
     }
     [self showPointer];
 }
 
 - (void)start {
     _at = self.cursor;
-    _last = CACurrentMediaTime();
+    _last = _moved = CACurrentMediaTime();
+    _paused = NO;
     [self movePointer];
     if (@available(macOS 14.0, *)) {
         CADisplayLink *link = [self displayLinkWithTarget:self selector:@selector(tick)];
@@ -233,6 +237,14 @@ static CALayer *arrow_layer(CGFloat scale) {
         _ticker = timer;
     }
     __weak DeskDiveStage *weak = self;
+    // The monitor can miss a jump, and then nothing else would end the pause.
+    _watch = [NSTimer timerWithTimeInterval:0.2
+                                    repeats:YES
+                                      block:^(__unused NSTimer *timer) {
+                                          [weak watch];
+                                      }];
+    _watch.tolerance = 0.05;
+    [NSRunLoop.mainRunLoop addTimer:_watch forMode:NSRunLoopCommonModes];
     NSEventMask mask = NSEventMaskMouseMoved | NSEventMaskLeftMouseDragged |
                        NSEventMaskRightMouseDragged | NSEventMaskOtherMouseDragged;
     _monitor = [NSEvent addGlobalMonitorForEventsMatchingMask:mask
@@ -244,8 +256,32 @@ static CALayer *arrow_layer(CGFloat scale) {
 - (void)stop {
     [_ticker invalidate];
     _ticker = nil;
+    [_watch invalidate];
+    _watch = nil;
     if (_monitor) [NSEvent removeMonitor:_monitor];
     _monitor = nil;
+}
+
+// Frames are needed only while the pointer is on its way.
+- (void)pause:(BOOL)paused {
+    if (!_ticker || _paused == paused) return;
+    _paused = paused;
+    if (@available(macOS 14.0, *)) {
+        ((CADisplayLink *)_ticker).paused = paused;
+    } else {
+        ((NSTimer *)_ticker).fireDate = paused ? NSDate.distantFuture : NSDate.date;
+    }
+}
+
+- (void)resume {
+    if (!_paused || _yielded) return;
+    _last = _moved = CACurrentMediaTime();
+    [self movePointer];
+    [self pause:NO];
+}
+
+- (void)watch {
+    if (!CGPointEqualToPoint(self.cursor, _at)) [self resume];
 }
 
 // The person's hand always wins. Any motion that is not the agent's brings the
@@ -256,7 +292,15 @@ static CALayer *arrow_layer(CGFloat scale) {
                 CGEventGetIntegerValueField(event, kCGEventSourceUserData) == _marker;
     if (_yielded == ours) {
         _yielded = !ours;
+        if (ours) [self movePointer];
         [self showPointer];
+    }
+    if (ours) {
+        [self resume];
+    } else {
+        // Hidden, and ready to set off from the person's last position.
+        _at = self.cursor;
+        [self pause:YES];
     }
 }
 
@@ -282,10 +326,14 @@ static CALayer *arrow_layer(CGFloat scale) {
     @autoreleasepool {
         CGPoint to = self.cursor;
         CFTimeInterval now = CACurrentMediaTime();
-        CGFloat step = reduce_motion() ? 1 : 1 - exp(-(now - _last) / 0.04);
+        CGFloat step = reduce_motion() ? 1 : 1 - exp(-(now - _last) / GLIDE);
         _last = now;
         CGFloat dx = to.x - _at.x, dy = to.y - _at.y;
-        if (dx == 0 && dy == 0) return;
+        if (dx == 0 && dy == 0) {
+            if (now - _moved > SETTLE) [self pause:YES];
+            return;
+        }
+        _moved = now;
         _at = hypot(dx, dy) < 0.3 ? to : CGPointMake(_at.x + dx * step, _at.y + dy * step);
         [self movePointer];
     }
@@ -298,6 +346,10 @@ static CALayer *arrow_layer(CGFloat scale) {
         _yielded = NO;
         [self showPointer];
     }
+    // The arrow is there before its ripple.
+    _at = point;
+    [self movePointer];
+    [self resume];
     BOOL still = reduce_motion();
     CAShapeLayer *ripple = [CAShapeLayer layer];
     CGPathRef circle = CGPathCreateWithEllipseInRect(
@@ -360,9 +412,34 @@ void deskdive_stage_free(void *stage) {
     [view setCue:CUE_OFF];
 }
 
+// Returns how long it takes. The caller orders the window out afterwards.
+double deskdive_window_fade(void *handle, double alpha) {
+    NSWindow *window = (__bridge NSWindow *)handle;
+    NSTimeInterval duration = reduce_motion() ? 0 : FADE;
+    [NSAnimationContext
+        runAnimationGroup:^(NSAnimationContext *context) {
+            context.duration = duration;
+            window.animator.alphaValue = alpha;
+        }
+        completionHandler:nil];
+    return duration;
+}
+
+void deskdive_window_alpha(void *handle, double alpha) {
+    NSWindow *window = (__bridge NSWindow *)handle;
+    // An empty animation replaces one that is still running.
+    [NSAnimationContext
+        runAnimationGroup:^(NSAnimationContext *context) {
+            context.duration = 0;
+            window.animator.alphaValue = alpha;
+        }
+        completionHandler:nil];
+    window.alphaValue = alpha;
+}
+
 // Autoreleased. Older systems get the material their own HUD windows use.
 void *deskdive_glass_new(void) {
-    NSColor *tint = [NSColor colorWithSRGBRed:0.07 green:0.07 blue:0.08 alpha:0.5];
+    NSColor *tint = [NSColor colorWithSRGBRed:0.07 green:0.07 blue:0.08 alpha:0.3];
     NSView *view = nil;
     // By name and key, so an SDK without the class still builds this file.
     Class glass = NSClassFromString(@"NSGlassEffectView");

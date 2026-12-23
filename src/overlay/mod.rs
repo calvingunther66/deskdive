@@ -379,6 +379,10 @@ trait Surfaces {
     fn supports_transient_canvas(&self) -> bool {
         false
     }
+    /// A blank canvas arrives as no canvas and no damage, and needs no pixels.
+    fn sparse_canvas(&self) -> bool {
+        false
+    }
     fn displays(&self) -> ResultOf<Vec<crate::desktop::MonitorInfo>>;
     fn ui_scale(&self, display: &crate::desktop::MonitorInfo) -> ResultOf<f32> {
         Ok(display.scale_factor as f32)
@@ -427,6 +431,10 @@ trait Surfaces {
         pill_bounds: Rect,
     ) -> ResultOf<()>;
     fn set_visible(&mut self, visible: bool) -> ResultOf<()>;
+    /// For idle pills only. Hiding for a capture must be immediate.
+    fn fade_visible(&mut self, visible: bool) -> ResultOf<()> {
+        self.set_visible(visible)
+    }
     fn set_editing(&mut self, editing: bool) -> ResultOf<()>;
     fn poll(&mut self) -> ResultOf<Vec<UiInput>>;
 }

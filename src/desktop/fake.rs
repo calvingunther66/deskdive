@@ -158,6 +158,8 @@ impl FakeDesktop {
 }
 
 impl Driver for FakeDesktop {
+    const KEEPS_FRAMES: bool = true;
+
     fn core(&self) -> &DesktopCore {
         &self.core
     }

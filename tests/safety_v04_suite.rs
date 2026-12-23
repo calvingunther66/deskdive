@@ -1110,6 +1110,258 @@ async fn hud_resume_reconnects_failed_monitor_and_allows_physical_resume() {
 }
 
 #[tokio::test]
+async fn one_hud_resume_click_finishes_once_the_new_monitor_reports_input() {
+    for escape in [false, true] {
+        let desktop = Arc::new(Desktop::default());
+        let (lost, first) = mpsc::unbounded();
+        let (tx, second) = mpsc::unbounded();
+        desktop.monitors.lock().unwrap().extend([second, first]);
+        let control = desktop.start(Arc::new(NoopDecider)).await;
+        drop(lost);
+        settle().await;
+        desktop.io.hud.push(OverlayEvent::ResumeClicked);
+        settle().await;
+        assert_eq!(control.status().await.unwrap().state, SessionState::Paused);
+        for (source, state) in [
+            (InputSource::Synthetic, SessionState::Paused),
+            (
+                InputSource::Physical,
+                if escape {
+                    SessionState::Paused
+                } else {
+                    SessionState::Ready
+                },
+            ),
+        ] {
+            tx.unbounded_send(Ok(InputEvent {
+                server_time_ms: None,
+                at: Instant::now(),
+                source,
+                kind: key(if escape { "Escape" } else { "a" }),
+            }))
+            .unwrap();
+            settle().await;
+            assert_eq!(control.status().await.unwrap().state, state);
+        }
+    }
+}
+
+async fn settle() {
+    for _ in 0..50 {
+        tokio::task::yield_now().await;
+    }
+}
+
+#[tokio::test]
+async fn using_the_desktop_during_a_screenshot_is_not_a_takeover() {
+    let io = Arc::new(Harness::default());
+    let control = io.start().await;
+    io.stall_capture.store(true, Ordering::Relaxed);
+    for (kind, state) in [
+        (key("a"), SessionState::Ready),
+        (InputKind::Motion { dx: 40., dy: 0. }, SessionState::Ready),
+        (key("Escape"), SessionState::Paused),
+    ] {
+        io.trace.lock().unwrap().clear();
+        let owner = control.clone();
+        let look = tokio::spawn(async move { owner.observe(CaptureRequest::default()).await });
+        timeout(Duration::from_secs(2), async {
+            while !io.trace.lock().unwrap().contains(&"capturing") {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        io.physical(kind);
+        settle().await;
+        io.resume_capture.notify_one();
+        assert_eq!(look.await.unwrap().is_ok(), state == SessionState::Ready);
+        assert_eq!(control.status().await.unwrap().state, state);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn slow_motion_takes_over_but_jitter_and_separate_nudges_do_not() {
+    for (steps, gap, state) in [
+        ([3., 3., 3.], 20, SessionState::Paused),
+        ([3., -3., 3.], 20, SessionState::Running),
+        ([3., 3., 3.], 300, SessionState::Running),
+    ] {
+        let io = Arc::new(Harness::default());
+        let control = io.start().await;
+        let _active = stall(&io, &control).await;
+        for dx in steps {
+            io.physical(InputKind::Motion { dx, dy: 0. });
+            settle().await;
+            tokio::time::advance(Duration::from_millis(gap)).await;
+        }
+        assert_eq!(control.status().await.unwrap().state, state);
+        control.stop().await.unwrap();
+    }
+}
+
+fn point_click() -> Update {
+    Update::Ready(Action::Click {
+        target: Target::Point(NormPoint { x: 0.25, y: 0.5 }),
+        button: MouseButton::Left,
+        count: 1,
+    })
+}
+
+#[tokio::test]
+async fn keys_and_text_follow_the_same_clients_steps_but_nobody_elses() {
+    let text = || Update::Ready(Action::Text("draft".into()));
+    let as_mcp = |control: &ControlHandle, header: &Envelope, update| {
+        let (control, header) = (control.clone(), header.clone());
+        async move {
+            control
+                .submit_with_owner(GrantOwner::Mcp, header, update)
+                .await
+                .unwrap()
+        }
+    };
+    let stale = |result: &ResultMsg| matches!(result, ResultMsg::Nack { reason, .. } if reason == "Stale observation");
+    for interference in ["none", "look", "action", "key"] {
+        let io = Arc::new(Harness::default());
+        let control = io.start().await;
+        control.observe(CaptureRequest::default()).await.unwrap();
+        let header = envelope(&control.status().await.unwrap());
+        for update in [point_click(), press("Tab"), text()] {
+            // Visible progress, so that the ineffective-action guard stays out.
+            io.pixel.fetch_add(40, Ordering::Relaxed);
+            let result = as_mcp(&control, &header, update).await;
+            assert!(!stale(&result), "{result:?}");
+        }
+        // Coordinates still need the current image.
+        let result = as_mcp(&control, &header, point_click()).await;
+        assert!(stale(&result), "{result:?}");
+        match interference {
+            "look" => {
+                control.observe(CaptureRequest::default()).await.unwrap();
+            }
+            "action" => {
+                let other = envelope(&control.status().await.unwrap());
+                assert!(!stale(&as_mcp(&control, &other, text()).await));
+            }
+            "key" => io.physical(key("a")),
+            _ => {}
+        }
+        let count = io.applied.lock().unwrap().len();
+        let result = as_mcp(&control, &header, text()).await;
+        assert_eq!(stale(&result), interference != "none", "{interference}");
+        assert_eq!(
+            io.applied.lock().unwrap().len(),
+            count + usize::from(interference == "none")
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_idle_session_drops_pixels_but_still_fences_the_next_click() {
+    for moved in [false, true] {
+        let desktop = Arc::new(Desktop::default());
+        let mut resting = config();
+        resting.idle_input_release = Some(Duration::from_secs(60));
+        let (_a, first) = mpsc::unbounded();
+        let (_b, second) = mpsc::unbounded();
+        *desktop.monitors.lock().unwrap() = vec![second, first];
+        let control = desktop.start_with(resting, Arc::new(NoopDecider)).await;
+        let seen = control.observe(CaptureRequest::default()).await.unwrap();
+        let held = Arc::downgrade(&seen.frame);
+        let header = envelope(&control.status().await.unwrap());
+        assert_eq!(header.observation_id, Some(seen.observation_id));
+        drop(seen);
+        settle().await;
+        assert!(held.upgrade().is_some());
+        tokio::time::sleep(Duration::from_secs(61)).await;
+        assert!(held.upgrade().is_none());
+        assert_eq!(
+            control.status().await.unwrap().observation_id,
+            header.observation_id
+        );
+        if moved {
+            desktop.bounds_queue.lock().unwrap().push_back(Rect {
+                x: 0,
+                y: 0,
+                width: 320,
+                height: 240,
+            });
+        }
+        let result = control.submit(header.clone(), point_click()).await.unwrap();
+        let applied = desktop.io.applied.lock().unwrap();
+        if moved {
+            assert!(
+                matches!(&result, ResultMsg::Nack { reason, .. } if reason == "Stale observation"),
+                "{result:?}"
+            );
+            assert!(applied.is_empty());
+        } else {
+            assert_eq!(applied[0].0, header.observation_id.unwrap(), "{result:?}");
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn text_cannot_follow_an_own_step_once_input_went_unwatched() {
+    for (rest, applied) in [(30, 2), (61, 1)] {
+        let desktop = Arc::new(Desktop::default());
+        let mut resting = config();
+        resting.idle_input_release = Some(Duration::from_secs(60));
+        let (_a, first) = mpsc::unbounded();
+        let (_b, second) = mpsc::unbounded();
+        *desktop.monitors.lock().unwrap() = vec![second, first];
+        let control = desktop.start_with(resting, Arc::new(NoopDecider)).await;
+        control.observe(CaptureRequest::default()).await.unwrap();
+        let header = envelope(&control.status().await.unwrap());
+        for pause in [0, rest] {
+            tokio::time::sleep(Duration::from_secs(pause)).await;
+            let text = Update::Ready(Action::Text("draft".into()));
+            control
+                .submit_with_owner(GrantOwner::Mcp, header.clone(), text)
+                .await
+                .unwrap();
+        }
+        assert_eq!(desktop.io.applied.lock().unwrap().len(), applied);
+    }
+}
+
+#[tokio::test]
+async fn risk_checks_capture_only_when_the_decision_can_use_it() {
+    // The client's look, then the one after the action or before its review.
+    for (decider, quartz, captures) in [
+        (Arc::new(NoopDecider) as Arc<dyn Decider>, false, 2),
+        (Arc::new(LocalDecider::default()), false, 2),
+        (Arc::new(EscalateAny), false, 3),
+        (Arc::new(EscalateAny), true, 2),
+    ] {
+        let desktop = Arc::new(Desktop {
+            entry: quartz.then_some(TextEntryEvidence::Clear),
+            ..Default::default()
+        });
+        let control = desktop.start(decider).await;
+        control.observe(CaptureRequest::default()).await.unwrap();
+        submit(&control, Update::Ready(Action::Text("draft".into()))).await;
+        assert_eq!(desktop.requests.lock().unwrap().len(), captures);
+    }
+}
+
+#[tokio::test]
+async fn blocked_typing_says_what_is_in_the_way() {
+    for (entry, reason) in [
+        (TextEntryEvidence::Protected, "password field"),
+        (TextEntryEvidence::Unavailable, "could not be read"),
+        (missing_focus(42), "no focused control"),
+    ] {
+        let (_, control) = entry_control(entry, config()).await;
+        let result = submit(&control, press("x")).await;
+        assert!(
+            matches!(&result, ResultMsg::Failed(text) if text.contains(reason)),
+            "{result:?}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn guide_and_step_confirm_cannot_be_downgraded_and_keep_read_only_actions() {
     for mode in [ExecutionMode::Guide, ExecutionMode::StepConfirm] {
         let mut cfg = config();

@@ -30,6 +30,8 @@ pub(super) struct Destination {
     pub origin: ProposalOrigin,
     pub caller: Option<Reply<Submission>>,
     pub options: SubmitOptions,
+    /// The last image that this MCP client saw.
+    pub seen: Option<u64>,
     pub still: bool,
     pub post_frame: Option<Box<Observation>>,
     pub tool: Option<String>,
@@ -44,6 +46,7 @@ impl Destination {
             origin,
             caller: None,
             options: SubmitOptions::default(),
+            seen: None,
             still: false,
             post_frame: None,
             tool: None,

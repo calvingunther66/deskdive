@@ -8,11 +8,13 @@ DeskDive ships prebuilt archives for macOS Apple Silicon (`aarch64-apple-darwin`
   ```sh
   xattr -d com.apple.quarantine "$(command -v deskdive)"
   ```
-- **Screen Recording and Accessibility**: macOS prompts separately for Screen Recording (display capture) and Accessibility (pointer and keyboard control). After enabling DeskDive in System Settings -> Privacy & Security, quit and reopen your terminal or coding agent host so the updated permissions apply.
-- **Notch, safe-area HUD, and menu bar tray**: DeskDive reads `NSScreen.safeAreaInsets` and AppKit `visibleFrame` automatically to keep the pill, popover, and bottom-right companion inside the usable display area. You can add extra top padding with `--hud-top-offset <PX>`. Left-clicking the monochrome template `NSStatusBar` icon opens Quick Controls; right-clicking opens the native menu.
-- **Who has control**: While the agent acts, a soft orange glow surrounds every display, the agent's own orange pointer replaces the system cursor, and the menu bar helmet turns into an orange badge. Clicks ripple where they land. The glow dims between steps, when the agent may act again, and everything clears after 10 seconds without a step. Move the mouse and your normal cursor is back at once; taking over, pausing or stopping clears the rest. None of it appears in DeskDive's own screenshots. `tray-only` shows just the badge, and `--headless` shows nothing. Reduce Motion in System Settings turns off the breathing, easing and ripple growth.
+- **Screen Recording and Accessibility**: macOS prompts separately for Screen Recording (display capture) and Accessibility (pointer and keyboard control). After enabling DeskDive in System Settings -> Privacy & Security, quit and reopen your terminal or coding agent host so the updated permissions apply. The background daemon restarts itself once Screen Recording or Accessibility is on.
+- **Notch, safe-area HUD, and menu bar tray**: DeskDive reads `NSScreen.safeAreaInsets` and AppKit `visibleFrame` automatically to keep the pill, popover, and bottom-right companion inside the usable display area. You can add extra top padding with `--hud-top-offset <PX>`. Left-clicking the monochrome template `NSStatusBar` icon opens Quick Controls; right-clicking opens the native menu. Quick Controls names the connected client, such as Claude Code, under the status. Drag the Pill to dock it at a corner or side; **Hide HUD** leaves only the menu bar icon.
+- **Who has control**: While the agent acts, a soft orange glow surrounds every display, the agent's own orange pointer replaces the system cursor, and the menu bar helmet turns into an orange badge. Clicks ripple where they land. The glow dims between steps, when the agent may act again, and everything clears after 10 seconds without a step. Move the mouse and your normal cursor is back at once; taking over, pausing or stopping clears the rest. None of it appears in DeskDive's own screenshots. Your normal cursor also returns while a confirmation or permission card is showing. `tray-only` shows just the badge, and `--headless` shows nothing. Reduce Motion in System Settings turns off the breathing, easing and ripple growth.
 - **Hiding the system cursor**: macOS lets only the frontmost application hide the cursor, so DeskDive sets an undocumented window server property (`SetsCursorInBackground`). If a macOS update removes it, both pointers show. The cursor returns when DeskDive exits, even after a crash.
-- **System glass**: The Pill and Quick Controls use `NSGlassEffectView` on macOS 26 and later and the HUD material before that, with a dark scrim that keeps text legible over white windows. Confirmation cards stay opaque.
+- **Taking over**: A click, a key, or pointer movement pauses the agent, including slow, steady movement. Using the Mac while DeskDive only takes a screenshot does not; Escape always does. If input monitoring stops, click Resume, then move the mouse. A HUD owned by the daemon can ask for a second click.
+- **An idle Pill** fades out and stays hidden when you switch Spaces. It is skipped by window cycling and stays in place in Mission Control. Reduce Motion turns the fades off.
+- **System glass**: The Pill and Quick Controls use `NSGlassEffectView` on macOS 26 and later and the HUD material before that, with a dark scrim that keeps text legible over white windows. Confirmation cards stay opaque, show shortcuts as Mac symbols (⇧⌘S) and mark the target on screen.
 - **Headless runs (`--headless`)**: `deskdive run --headless`, `deskdive mcp --headless`, and `deskdive mcp --print-config` skip AppKit initialization when you do not need the floating HUD.
 
 ## Display capture (`ScreenCaptureKit` and Quartz fallback)
@@ -23,12 +25,32 @@ DeskDive ships prebuilt archives for macOS Apple Silicon (`aarch64-apple-darwin`
 - Build from source with the macOS 14 SDK or newer. The Objective-C bridge (`build.rs`) defaults to an `11.0` deployment target, matching the release workflow.
 - If you override `MACOSX_DEPLOYMENT_TARGET`, keep it below `14.0` to retain the runtime Quartz fallback on older systems.
 
+## Talking to Claude (`DeskDive.app`)
+
+Press **⌥⇧Space** anywhere, say what you want, and stop. The Claude app opens a new chat with your words in the message field. Nothing is sent until you press Return there.
+
+Build and install it from a checkout (macOS 26 and Xcode 26 or later):
+
+```sh
+cargo build --release --locked
+scripts/macos-app.sh --install   # ~/Applications/DeskDive.app
+open ~/Applications/DeskDive.app
+```
+
+- **The panel** shows your words as you speak, over every Space and full-screen app, without taking the app in front away from you. A pause starts a short countdown on **Ask Claude**. Keep talking to add more.
+- **Return** or the shortcut opens Claude at once. **⌘Return** starts a Claude Code session in the Claude app instead, so code can run next to other work. **Escape** closes the panel.
+- **The gear** changes the shortcut, turns off opening Claude on a pause, and opens DeskDive at login. DeskDive stays ready in the background after you open it, with no Dock icon, until you quit it from the same menu.
+- **Shortcuts, Spotlight and Siri** get three actions: *Talk to Claude*, *Ask Claude* (with text) and *Start Claude Code*. Use them in your own shortcuts, or give one a key or an Action button.
+- Speech is transcribed on this Mac by the same model as `deskdive listen`. The panel asks macOS to leave it out of screenshots, but newer capture tools, DeskDive included, can still show it.
+- macOS asks for the microphone once, for DeskDive. Without a signing certificate it asks again after each build.
+
 ## Talking to a coding agent
 
 `deskdive listen` transcribes the microphone and prints one line for each thing you say to the agent:
 
 - Say "hey Claude", then talk. The conversation stays open for 60 seconds after each sentence (`--window`), then needs the phrase again (`--wake`). Say "stop listening" to end.
 - Speech outside a conversation is dropped and never printed. `--everything` prints it all, including other people and loudspeakers.
+- With `DeskDive.app` installed, the same panel shows what the agent is being told and leaves the screen between conversations. `--no-panel` turns it off.
 - `--microphone macbook` uses the first input with that in its name instead of the system input. AirPods that are not being worn send only silence.
 - Transcription runs on this Mac with the macOS 26 speech model. DeskDive stores no audio and sends none; the printed lines go wherever your agent sends its input. The first run asks for microphone access for your terminal.
 
@@ -38,19 +60,24 @@ In Claude Code, type: `Monitor "deskdive listen". Each line is me speaking.` The
 
 ## Claude chats and Cowork
 
-The Claude desktop app can give DeskDive to ordinary chats and Cowork tasks, with no Claude Code session. Quit Claude, add this to `mcpServers` in `~/Library/Application Support/Claude/claude_desktop_config.json`, then reopen it:
+The Claude desktop app can give DeskDive to ordinary chats and Cowork tasks, with no Claude Code session:
 
-```json
-"deskdive": { "command": "/Users/you/.local/bin/deskdive", "args": ["mcp", "--shared"] }
+```sh
+deskdive connect claude-desktop   # then quit and reopen Claude
 ```
 
+- This adds `deskdive mcp --shared` to `~/Library/Application Support/Claude/claude_desktop_config.json`. On a Mac, `connect` uses `--shared` for every client and updates entries that an older DeskDive wrote.
 - `--shared` is required. Claude starts one copy for chats and another for Cowork, and without it the second one fails with "couldn't start for Cowork and Code sessions".
 - Claude starts DeskDive under its own identity, so macOS asks for Screen Recording and Accessibility for `deskdive` itself, even if your terminal already has them. Allow Screen Recording first. macOS 27.4 does not list a command-line program under Accessibility by itself: drag `deskdive` from Finder into that list (System Settings may call it System & App Protection Override), or add it with **+**. DeskDive restarts itself once Accessibility is on.
-- macOS ties both permissions to the code signature. A binary you build yourself is ad-hoc signed, so replacing it loses them, and the old switch can stay on without working: remove the entry with **−** and add it again. Sign each build with the same certificate and identifier to keep them: `codesign --force --identifier <your.identifier> --sign <certificate> deskdive`.
+- macOS ties both permissions to the code signature. A binary you build yourself is ad-hoc signed, so replacing it loses them, and the old switch can stay on without working: remove the entry with **−** and add it again. `scripts/install-macos.sh` builds DeskDive and signs it like the installed copy, so the permissions stay. It leaves a running daemon alone.
 - Sessions started on the web or a phone reach local servers only through the desktop app, while it is open and the Mac is awake.
 - Confirmation cards and Resume after a physical takeover are local on purpose. Nobody can approve them from a phone.
 - The pill leaves the screen after a few seconds of idling, or after Stop. When a chat asks for the screen after a Stop, the pill returns with "Allow a new session?": press play to allow it. The chat cannot lift a Stop itself.
 
+- `deskdive daemon enable` starts DeskDive at login and after a crash. `deskdive daemon disable` ends that from the next login.
+- After Stop or Quit, a daemon that an agent starts waits until you allow it.
+- When you replace the binary, the daemon moves to the new build after a few idle minutes with the display awake.
+- Opening an app or a link waits up to 1.5 seconds for it to come to the front.
 - DeskDive watches the keyboard and mouse only so that you can take over. It stops after a minute without work, and at once after Stop, so the menu bar no longer lists it as using them. The next request starts watching again before anything moves.
 
 ## Window focus

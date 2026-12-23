@@ -7,7 +7,10 @@ use crate::{
     control::SessionResetOutcome,
     overlay::{HudOptions, companion::SkinCatalog},
 };
-use crossterm::event::{self, Event, KeyEventKind, KeyModifiers};
+use crossterm::{
+    cursor,
+    event::{self, Event, KeyEventKind, KeyModifiers},
+};
 use futures::{FutureExt, StreamExt, stream::FuturesUnordered};
 use std::{process::Stdio, time::Duration};
 use tokio::{process::Command, time::timeout};
@@ -142,7 +145,7 @@ impl Console {
                 value.insert_str(0, "[ ] ")
             }
         }
-        page.body = Rows::new(page.width);
+        page.body = Rows::new(page.width, page.ui);
         page.menu(key, options, i);
         if key == K::PanelMode {
             page.body.blank();
@@ -274,8 +277,9 @@ impl Console {
                     b.push(format!("[{key}] {}", t(k)))
                 }
                 b.blank();
-                for line in sys.checks.lines(ui) {
-                    b.push(line)
+                for (line, failed) in sys.checks.lines(ui) {
+                    let style = if failed { ui.fail() } else { Style::default() };
+                    b.styled(line, style)
                 }
                 page.hints.push(BACK)
             }
@@ -283,19 +287,14 @@ impl Console {
         &sys.scroll
     }
     pub fn paste(&mut self, text: &str) {
-        if let Some(draft) = self.uplink.as_mut().and_then(|job| job.draft.as_mut()) {
-            draft.insert(text);
-            return;
-        }
-        match self.tab {
-            Tab::Models => self.models.paste(text),
-            Tab::System => {
-                if let Some(editor) = &mut self.system.editing {
-                    editor.insert(text)
-                }
-            }
-            _ => {}
-        }
+        let draft = self.uplink.as_mut().and_then(|job| job.draft.as_mut());
+        let editor = match self.tab {
+            _ if draft.is_some() => draft,
+            Tab::Models => self.models.editor(),
+            Tab::System => self.system.editing.as_mut(),
+            _ => None,
+        };
+        self.notice = paste(editor, text);
     }
     pub fn handle(&mut self, key: KeyCode) -> Action {
         self.notice = None;
@@ -1101,12 +1100,42 @@ impl Restore {
         if self.paste {
             let _ = crossterm::execute!(io::stdout(), event::DisableBracketedPaste);
         }
+        // Drawing hides the cursor, and only dropping the terminal shows it
+        // again. Leaving through `process::exit` never gets that far.
+        let _ = crossterm::execute!(io::stdout(), cursor::Show);
         ratatui::restore()
     }
 }
 impl Drop for Restore {
     fn drop(&mut self) {
         self.restore()
+    }
+}
+/// Closing the window or logging out must leave the terminal usable.
+struct Closing {
+    #[cfg(unix)]
+    signals: [tokio::signal::unix::Signal; 2],
+}
+impl Closing {
+    fn new() -> io::Result<Self> {
+        #[cfg(unix)]
+        use tokio::signal::unix::{SignalKind, signal};
+        Ok(Self {
+            #[cfg(unix)]
+            signals: [
+                signal(SignalKind::terminate())?,
+                signal(SignalKind::hangup())?,
+            ],
+        })
+    }
+    async fn requested(&mut self) {
+        #[cfg(unix)]
+        {
+            let [terminate, hangup] = &mut self.signals;
+            tokio::select! { _ = terminate.recv() => {}, _ = hangup.recv() => {} }
+        }
+        #[cfg(not(unix))]
+        std::future::pending::<()>().await
     }
 }
 fn input() -> tokio::sync::mpsc::Receiver<io::Result<Event>> {
@@ -1138,9 +1167,24 @@ fn key(event: Event, paste: impl FnOnce(&str), restore: &Restore) -> Option<KeyC
             restore.restore();
             std::process::exit(130);
         }
-        return Some(k.code);
+        return unmodified(k.code, k.modifiers);
     }
     None
+}
+/// Views handle plain keys. A chord must not type its letter or trigger that
+/// letter's action, except for the line editing chords every shell has.
+fn unmodified(code: KeyCode, modifiers: KeyModifiers) -> Option<KeyCode> {
+    let control = modifiers.contains(KeyModifiers::CONTROL);
+    let alt = modifiers.contains(KeyModifiers::ALT);
+    match code {
+        // Windows reports AltGr, which types characters, as both.
+        Char(_) if control && alt => Some(code),
+        Char('a') if control => Some(Home),
+        Char('e') if control => Some(End),
+        Char('h') if control => Some(Backspace),
+        Char(_) if control || alt => None,
+        _ => Some(code),
+    }
 }
 
 pub async fn run(
@@ -1184,6 +1228,7 @@ pub async fn run_with_session(
     if restore.paste {
         crossterm::execute!(io::stdout(), event::EnableBracketedPaste)?;
     }
+    let mut closing = Closing::new()?;
     let mut events = input();
     let cfg = if let Some(cfg) = config {
         cfg
@@ -1194,6 +1239,7 @@ pub async fn run_with_session(
         loop {
             terminal.draw(|frame| wizard.render(frame, ""))?;
             tokio::select! {
+                _=closing.requested()=>return Ok(()),
                 Some(event)=events.recv()=>{
                     let Some(k)=key(event?,|s|wizard.paste(s),&restore) else{continue};
                     match wizard.handle(k){
@@ -1217,6 +1263,7 @@ pub async fn run_with_session(
         }
     };
     let mut app = Console::open(path, &root, cfg, &hud);
+    app.local_time = true;
     let mut jobs = FuturesUnordered::new();
     let mut status_in_flight = false;
     let mut uplink_in_flight = false;
@@ -1247,6 +1294,7 @@ pub async fn run_with_session(
             }
         })?;
         tokio::select! {
+            _=closing.requested()=>return Ok(()),
             _=timer.tick()=>refresh=true,
             Some(event)=events.recv()=>{
                 let Some(k)=key(event?,|s|app.paste(s),&restore) else{continue};
@@ -1315,6 +1363,29 @@ pub async fn run_with_session(
                 }
             },
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn chords_edit_a_line_but_never_type_or_trigger_a_letter() {
+    let (control, alt) = (KeyModifiers::CONTROL, KeyModifiers::ALT);
+    for (code, modifiers, expected) in [
+        (Char('q'), control, None),
+        (Char('x'), alt, None),
+        (Char('a'), control, Some(Home)),
+        (Char('e'), control, Some(End)),
+        (Char('h'), control, Some(Backspace)),
+        (Char('@'), control | alt, Some(Char('@'))),
+        (Char('Q'), KeyModifiers::SHIFT, Some(Char('Q'))),
+        (Left, control, Some(Left)),
+        (Char('q'), KeyModifiers::NONE, Some(Char('q'))),
+    ] {
+        assert_eq!(
+            unmodified(code, modifiers),
+            expected,
+            "{modifiers:?} {code:?}"
+        );
     }
 }
 

@@ -19,12 +19,14 @@ use crate::{
 pub struct IpcHost {
     ipc: Arc<dyn DaemonIpc>,
     submit_peer: Arc<Mutex<SubmitPeer>>,
+    client: Arc<Mutex<Option<String>>>,
 }
 
 #[derive(Default)]
 struct SubmitPeer {
     nonce: Option<uuid::Uuid>,
     options: Arc<tokio::sync::OnceCell<()>>,
+    names_clients: bool,
 }
 
 impl IpcHost {
@@ -32,6 +34,20 @@ impl IpcHost {
         Self {
             ipc,
             submit_peer: Default::default(),
+            client: Default::default(),
+        }
+    }
+
+    fn named(&self, request: IpcRequest) -> IpcRequest {
+        if !request.can_name_client() || !self.submit_peer.lock().unwrap().names_clients {
+            return request;
+        }
+        match self.client.lock().unwrap().clone() {
+            Some(client) => IpcRequest::As {
+                client,
+                request: Box::new(request),
+            },
+            None => request,
         }
     }
 
@@ -57,7 +73,7 @@ impl IpcHost {
             request,
             IpcRequest::Submit { .. } | IpcRequest::SubmitWithOptions { .. }
         );
-        let reply = self.ipc.request(request).await;
+        let reply = self.ipc.request(self.named(request)).await;
         if submitting
             && let Err(error) = &reply
             && matches!(
@@ -158,6 +174,7 @@ impl IpcHost {
                     peer.nonce = Some(instance.nonce);
                     peer.options = Arc::default();
                 }
+                peer.names_clients = status.names_clients;
                 Ok(status)
             }
             _ => Err(HostError::Unavailable(
@@ -185,6 +202,14 @@ impl IpcHost {
 }
 
 impl Host for IpcHost {
+    fn identify(&self, client: &str) -> bool {
+        let label = super::client_label(client);
+        let mut current = self.client.lock().unwrap();
+        let changed = *current != label;
+        *current = label;
+        changed
+    }
+
     fn status(&self) -> BoxFuture<'_, Result<ControlStatus, HostError>> {
         Box::pin(async move { Ok(self.daemon_status().await?.session) })
     }
@@ -212,11 +237,11 @@ impl Host for IpcHost {
         Box::pin(async move {
             let reply = self
                 .ipc
-                .request(IpcRequest::ObserveSince {
+                .request(self.named(IpcRequest::ObserveSince {
                     request: request.clone(),
                     roi,
                     since,
-                })
+                }))
                 .await;
             // Earlier v2 listeners can also close the stream on an unknown variant.
             // Only this read-only operation can fall back. Never retry a timeout.

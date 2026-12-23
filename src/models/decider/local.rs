@@ -27,6 +27,10 @@ impl Decider for NoopDecider {
         Box::pin(ready(Ok(RiskEscalation::Allow)))
     }
 
+    fn risk_needs_screen(&self, _: &Update) -> bool {
+        false
+    }
+
     fn rerank_candidates(&self, _: Ctx, _: RerankInput) -> Decision<RerankVerdict> {
         Box::pin(ready(Ok(RerankVerdict::Uncertain)))
     }
@@ -235,6 +239,9 @@ impl Decider for LocalDecider {
             })
             .await
         })
+    }
+    fn risk_needs_screen(&self, update: &Update) -> bool {
+        !matches!(update, Update::Ready(Action::Text(_)))
     }
     fn rerank_candidates(&self, ctx: Ctx, input: RerankInput) -> Decision<RerankVerdict> {
         Box::pin(async move { cancellable(&ctx, async { Ok(rank(&input)) }).await })

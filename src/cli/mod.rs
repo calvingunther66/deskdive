@@ -3,12 +3,13 @@
 use crate::{
     config::{AppConfig, HudAnchor, HudStyle, MemoryStore, SkinId},
     connect::{self, ConnectOutcome, HostKind},
-    daemon::{DaemonIpc, IpcRequest, IpcResponse, JobRef},
+    daemon::{DaemonIpc, DaemonStatus, IpcRequest, IpcResponse, JobRef},
     desktop::DesktopBackend,
     diagnostics::{self, HudSelfCheck},
     i18n::{I18nCatalog, Locale, MsgKey},
     overlay::{self, Overlay, OverlayError},
     telemetry::{HistoryRecord, JsonlLedger, UsageSummary},
+    tui,
 };
 use clap::{Parser, Subcommand};
 use serde::Serialize;
@@ -30,18 +31,22 @@ macro_rules! examples {
 
 #[derive(Parser)]
 #[command(name="deskdive", version, color=clap::ColorChoice::Never, about = "Control your desktop with text or voice.",
-    after_help = examples!("doctor", "run --text-only", "mcp --print-config"))]
+    after_help = examples!("connect claude-code", "daemon status", "doctor"))]
 pub struct Cli {
     #[arg(long, global = true)]
     /// Emit one machine-readable JSON result.
     pub json: bool,
-    #[arg(long,global=true,value_parser=parse_locale)]
+    /// Language for text, such as en, de or zh-CN. Defaults to the system language.
+    #[arg(long, global = true, value_name = "TAG", help_heading = "Display", value_parser = parse_locale)]
     pub locale: Option<Locale>,
-    #[arg(long,global=true,value_parser=parse_enum::<HudAnchor>)]
+    /// HUD position: top, middle or bottom, then left or right, such as top-right.
+    #[arg(long, global = true, value_name = "PLACE", help_heading = "Display", value_parser = parse_enum::<HudAnchor>)]
     pub hud_anchor: Option<HudAnchor>,
-    #[arg(long,global=true,value_parser=parse_enum::<HudStyle>)]
+    /// HUD style: pill, companion or tray-only.
+    #[arg(long, global = true, value_name = "STYLE", help_heading = "Display", value_parser = parse_enum::<HudStyle>)]
     pub hud_style: Option<HudStyle>,
-    #[arg(long, global = true)]
+    /// Companion skin, by the name of its folder.
+    #[arg(long, global = true, value_name = "NAME", help_heading = "Display")]
     pub skin: Option<SkinId>,
     /// Load model routes and profiles from a TOML file.
     #[arg(long, global = true, value_name = "TOML")]
@@ -50,11 +55,11 @@ pub struct Cli {
     /// Distance in pixels from the top of the display to the HUD pill.
     /// Raise it on notched displays so the pill clears the camera housing
     /// (for example 72 on a 2x MacBook Pro). Clamped inside the display.
-    #[arg(long, global = true, value_name = "PX", default_value_t = overlay::DEFAULT_TOP_OFFSET)]
+    #[arg(long, global = true, value_name = "PX", help_heading = "Display", default_value_t = overlay::DEFAULT_TOP_OFFSET)]
     pub hud_top_offset: u32,
 
     /// Override automatic HUD scaling (0.5 to 3.0).
-    #[arg(long, global = true, value_name = "FACTOR", value_parser = hud_scale)]
+    #[arg(long, global = true, value_name = "FACTOR", help_heading = "Display", value_parser = hud_scale)]
     pub hud_scale: Option<f32>,
 
     /// Display server to use. Normally detected automatically.
@@ -106,26 +111,32 @@ pub enum Command {
         #[command(subcommand)]
         action: Option<UplinkCommand>,
     },
-    /// Register DeskDive with a host.
+    /// Let Claude or another agent use DeskDive.
     Connect {
+        /// Agent to register DeskDive with.
         host: HostKind,
-        #[arg(long)]
+        /// Settings file of the agent, if it is not in the usual place.
+        #[arg(long, value_name = "FILE")]
         host_config: Option<PathBuf>,
     },
-    /// Remove the DeskDive registration.
+    /// Remove DeskDive from an agent.
     Disconnect {
+        /// Agent to remove DeskDive from.
         host: HostKind,
-        #[arg(long)]
+        /// Settings file of the agent, if it is not in the usual place.
+        #[arg(long, value_name = "FILE")]
         host_config: Option<PathBuf>,
     },
     /// Summarize token usage and cost.
     Usage {
-        #[arg(long, default_value_t = 1)]
+        /// Days to include, counted in UTC. 1 is today.
+        #[arg(long, value_name = "N", default_value_t = 1)]
         days: usize,
     },
     /// List recorded sessions.
     History {
-        #[arg(long, default_value_t = 1)]
+        /// Days to include, counted in UTC. 1 is today.
+        #[arg(long, value_name = "N", default_value_t = 1)]
         days: usize,
     },
     /// Check capture, HUD and input monitoring locally.
@@ -193,13 +204,22 @@ pub enum Command {
         /// Spoken language, such as en-US. Defaults to the system language.
         #[arg(long, value_name = "TAG")]
         language: Option<String>,
+        /// Do not show what you say on screen. The panel needs DeskDive.app.
+        #[arg(long)]
+        no_panel: bool,
+        /// Print live events for DeskDive.app.
+        #[arg(long, hide = true, conflicts_with_all = ["wake", "everything"])]
+        feed: bool,
     },
     /// Serve desktop tools over line-delimited JSON-RPC on standard I/O.
-    #[command(after_help = examples!("mcp --print-config", "mcp --shared", "mcp --headless"))]
+    #[command(after_help = examples!("mcp --print-config --host codex", "mcp --shared", "mcp --headless"))]
     Mcp {
-        /// Print an OpenCode stdio server configuration and exit.
+        /// Print a stdio server configuration and exit.
         #[arg(long)]
         print_config: bool,
+        /// Client to print the configuration for. Defaults to OpenCode.
+        #[arg(long, value_enum, value_name = "HOST", requires = "print_config")]
+        host: Option<HostKind>,
         /// Hide the HUD while keeping desktop tools available on a connected display.
         #[arg(long)]
         headless: bool,
@@ -245,12 +265,15 @@ impl Cli {
 }
 #[derive(Subcommand)]
 pub enum ConfigCommand {
+    /// Print the settings file with its defaults filled in.
     Show,
     /// Preview the unified diff or apply it after saving a private backup.
     #[command(group(clap::ArgGroup::new("operation").required(true).args(["preview", "apply"])))]
     Migrate {
+        /// Show the changes without writing them.
         #[arg(long)]
         preview: bool,
+        /// Write the changes and keep a backup.
         #[arg(long)]
         apply: bool,
     },
@@ -258,50 +281,71 @@ pub enum ConfigCommand {
 
 #[derive(clap::Args)]
 pub struct ProviderFields {
+    /// Kind of provider, such as anthropic, ollama or openai-compat.
     #[arg(long)]
     kind: Option<String>,
+    /// Wire protocol, if it differs from the usual one for this kind.
     #[arg(long)]
     protocol: Option<String>,
-    #[arg(long)]
+    /// Address of the service.
+    #[arg(long, value_name = "URL")]
     endpoint: Option<String>,
+    /// Model to request.
     #[arg(long)]
     model: Option<String>,
-    #[arg(long)]
+    /// Environment variable that holds the API key.
+    #[arg(long, value_name = "VARIABLE")]
     api_key_env: Option<String>,
-    #[arg(long)]
+    /// Name of a key saved with `deskdive credential set`.
+    #[arg(long, value_name = "NAME")]
     credential_name: Option<String>,
+    /// Ask the model to think before it answers.
     #[arg(long, action = clap::ArgAction::Set)]
     thinking: Option<bool>,
 }
 
 #[derive(Subcommand)]
 pub enum ProviderCommand {
+    /// List providers and the role each one has.
     List,
+    /// Add a provider.
     Add {
+        /// Your name for the provider.
         name: String,
         #[command(flatten)]
         fields: ProviderFields,
     },
+    /// Change a provider. Fields you leave out stay as they are.
     Edit {
+        /// Provider to change.
         name: String,
-        #[arg(long)]
+        /// New name for it.
+        #[arg(long, value_name = "NAME")]
         rename: Option<String>,
         #[command(flatten)]
         fields: ProviderFields,
     },
+    /// Remove a provider that no role uses.
     Remove {
+        /// Provider to remove.
         name: String,
     },
+    /// Choose the provider for a role.
     Route {
+        /// Role to assign.
         #[arg(value_parser = ["speech", "brain", "decide", "motor", "verify"])]
         role: String,
+        /// Provider that takes the role.
         provider: String,
+        /// Model for this role only.
         #[arg(long)]
         model: Option<String>,
     },
     /// Check connectivity without sending credentials.
     Test {
+        /// Provider to test.
         name: String,
+        /// Test it with the model of this role.
         #[arg(long, value_parser = ["speech", "brain", "decide", "motor", "verify"])]
         role: Option<String>,
     },
@@ -309,48 +353,77 @@ pub enum ProviderCommand {
 
 #[derive(Subcommand)]
 pub enum CredentialCommand {
+    /// List the names of saved keys, never their values.
     List,
     /// Read a single secret from standard input, never from process arguments.
     Set {
+        /// Name to save the key under.
         name: String,
+        /// Read the key from standard input.
         #[arg(long)]
         stdin: bool,
     },
+    /// Delete a saved key.
     Remove {
+        /// Name of the key to delete.
         name: String,
     },
 }
 
 #[derive(Subcommand)]
 pub enum DaemonCommand {
+    /// Run the daemon in this terminal.
     Run,
+    /// Start the daemon in the background.
     Start,
+    /// Stop the daemon.
     Stop,
+    /// Show the session, its settings and who is acting.
     Status,
+    /// Print recent log lines.
     Logs,
+    /// Start DeskDive at login, and again after a crash.
+    #[cfg(target_os = "macos")]
+    Enable,
+    /// No longer start DeskDive at login.
+    #[cfg(target_os = "macos")]
+    Disable,
 }
 #[derive(Subcommand, Default)]
 pub enum MemoryCommand {
+    /// Print the saved entries.
     #[default]
     List,
+    /// Save an entry.
     Add {
+        /// Text to remember.
         entry: String,
     },
+    /// Delete an entry.
     Forget {
+        /// Position of the entry in the list.
         index: usize,
     },
+    /// Open the memory file in an editor.
     Edit {
-        #[arg(long)]
+        /// Editor to use. Defaults to EDITOR.
+        #[arg(long, value_name = "COMMAND")]
         editor: Option<String>,
     },
+    /// Read the memory file again after changing it by hand.
     Reload,
 }
 #[derive(Subcommand)]
 pub enum SessionCommand {
+    /// Show the session, its settings and who is acting.
     Status,
+    /// Clear the conversation and start again.
     Reset,
+    /// Pause every action.
     Pause,
+    /// Allow actions again after a pause.
     Resume,
+    /// Stop the session.
     Stop,
 }
 #[derive(Subcommand)]
@@ -364,25 +437,36 @@ pub enum RecordCommand {
 }
 #[derive(Subcommand, Default)]
 pub enum UplinkCommand {
+    /// List agents and their running job.
     #[default]
     List,
+    /// Give an agent a task.
     Prompt {
+        /// Agent to ask.
         name: String,
+        /// Task in plain words.
         text: String,
     },
+    /// Cancel a running job.
     Cancel {
+        /// Job to cancel, as shown by list.
         job_ref: uuid::Uuid,
     },
     #[command(about = I18nCatalog::detect().text(MsgKey::UplinkSteer))]
     Steer {
+        /// Job to steer, as shown by list.
         job_ref: uuid::Uuid,
+        /// Message for the agent.
         text: String,
     },
     #[command(about = I18nCatalog::detect().text(MsgKey::UplinkProgress))]
     Progress {
+        /// Job to read, as shown by list.
         job_ref: uuid::Uuid,
+        /// Show only entries after this number.
         #[arg(long, default_value_t = 0, value_name = "SEQ")]
         after: u64,
+        /// Show at most this many entries.
         #[arg(long, value_name = "N")]
         limit: Option<usize>,
     },
@@ -589,7 +673,121 @@ pub fn print_result_localized(data: &impl Serialize, json: bool, locale: Locale)
     if value.get("steered").is_some() || value.get("uplink_progress").is_some() {
         return management::print_uplink(&mut out, serde_json::from_value(value)?, catalog);
     }
+    if let Some(lines) = summary(&value, catalog) {
+        return lines.iter().try_for_each(|line| writeln!(out, "{line}"));
+    }
     fields(&mut out, &value, catalog, "", 0)
+}
+
+/// Readable forms of the results people ask for most. Anything else keeps the
+/// generic field list, and so does a shape that a newer daemon has changed.
+fn summary(value: &serde_json::Value, catalog: I18nCatalog) -> Option<Vec<String>> {
+    use serde_json::{Value, from_value};
+    if let Value::String(outcome) = value {
+        return connect_text(outcome).map(|key| vec![catalog.text(key).into()]);
+    }
+    if value.get("status").is_some_and(Value::is_object) {
+        return match from_value(value.clone()) {
+            Ok(IpcResponse::Status(status)) => Some(status_lines(&status, catalog)),
+            _ => None,
+        };
+    }
+    if value.get("known_micro_usd").is_some() {
+        return Some(usage_lines(&from_value(value.clone()).ok()?, catalog));
+    }
+    if value.is_array() {
+        let records: Vec<HistoryRecord> = from_value(value.clone()).ok()?;
+        if records.is_empty() {
+            return Some(vec![catalog.text(MsgKey::CliNoHistory).into()]);
+        }
+        let line = |record| tui::dated_history_line(record, catalog.locale);
+        return Some(records.iter().map(line).collect());
+    }
+    None
+}
+
+fn connect_text(outcome: &str) -> Option<MsgKey> {
+    Some(match outcome {
+        "added" | "updated" => MsgKey::CliConnected,
+        "already_connected" => MsgKey::CliAlreadyConnected,
+        "removed" => MsgKey::CliDisconnected,
+        "already_disconnected" => MsgKey::CliAlreadyDisconnected,
+        _ => return None,
+    })
+}
+
+fn labelled(label: &str, value: &str) -> String {
+    use unicode_width::UnicodeWidthStr;
+    let pad = 24_usize.saturating_sub(label.width());
+    let value = value.replace(char::is_control, " ");
+    format!("{label}{:pad$} {value}", "")
+}
+
+fn status_lines(status: &DaemonStatus, catalog: I18nCatalog) -> Vec<String> {
+    use MsgKey::*;
+    let t = |key| catalog.text(key);
+    let row = |label, value: &str| labelled(t(label), value);
+    let settings = &status.settings;
+    let mut lines = vec![row(CliLabelState, t(tui::state_key(status.session.state)))];
+    if let Some(cause) = status.session.pause_cause {
+        lines.push(row(CliLabelDetail, t(cause.message_key())));
+    }
+    if let Some(names) = tui::missing_access(status) {
+        lines.push(t(LiveNeedsAccess).replace("{names}", &names));
+    }
+    let route = status.active_route.as_deref().unwrap_or(t(PanelRouteNone));
+    lines.extend([
+        row(LiveControl, t(tui::owner_key(status.grant_owner))),
+        row(LiveActiveRoute, route),
+        row(PanelMode, t(tui::mode_keys(settings.mode).0)),
+        row(PanelPacing, t(tui::pacing_key(settings.pacing))),
+        row(RecRow, &status.recording.ui_status(t)),
+    ]);
+    if let Some(state) = status.watch.ui_state() {
+        lines.push(row(WatchRow, t(state)));
+    }
+    if settings.muted {
+        lines.push(row(RoleSpeech, t(PanelMicOff)));
+    }
+    if status.active_jobs > 0 {
+        lines.push(t(PanelJobs).replace("{count}", &status.active_jobs.to_string()));
+    }
+    if status.permission_pending {
+        lines.push(t(CardAgentPerm).into());
+    }
+    if let Some(instance) = &status.instance {
+        lines.push(row(CliLabelPid, &instance.pid.to_string()));
+    }
+    lines
+}
+
+fn usage_lines(usage: &UsageSummary, catalog: I18nCatalog) -> Vec<String> {
+    use MsgKey::*;
+    let row = |label, value: &str| labelled(catalog.text(label), value);
+    if usage.records == 0 {
+        return vec![row(UsageRecords, "0")];
+    }
+    let price = |amount, unknown| tui::price_text(amount, unknown, catalog.locale);
+    let mut lines = vec![
+        row(
+            UsageCost,
+            &price(usage.known_micro_usd, usage.has_unknown_pricing),
+        ),
+        row(UsageRecords, &usage.records.to_string()),
+        row(UsageInput, &usage.input_tokens.to_string()),
+        row(UsageCached, &usage.cached_tokens.to_string()),
+        row(UsageOutput, &usage.output_tokens.to_string()),
+        row(UsageImagesSent, &usage.images_sent.to_string()),
+    ];
+    for route in &usage.by_route {
+        let role = field_label("", &route.role).map_or(route.role.as_str(), |k| catalog.text(k));
+        let cost = price(route.known_micro_usd, route.has_unknown_pricing);
+        lines.push(labelled(
+            role,
+            &format!("{} / {}   {cost}", route.provider, route.model),
+        ));
+    }
+    lines
 }
 
 pub fn report_error(code: ExitStatusCode) -> std::process::ExitCode {
@@ -723,5 +921,66 @@ pub async fn dispatch_self_check(
 mod management;
 pub use management::{
     DaemonProcess, ManagementError, dispatch_config, dispatch_credentials, dispatch_daemon,
-    dispatch_management, dispatch_provider, ipc_error_exit, ipc_output,
+    dispatch_management, dispatch_provider, ipc_error_exit, ipc_output, ipc_reason,
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn text(value: serde_json::Value) -> String {
+        summary(&value, I18nCatalog::new(Locale::En))
+            .unwrap_or_default()
+            .join("\n")
+    }
+
+    #[test]
+    fn common_results_read_as_text_and_unknown_shapes_keep_the_field_list() {
+        let status = text(json!({"status": {
+            "session": {"state":"paused", "session_id":"private", "generation_id":1,
+                        "scene_revision":0, "next_seq":1, "pause_cause":"physical_takeover"},
+            "settings": {"mode":"standard"},
+            "grant_owner": "mcp",
+        }}));
+        assert!(
+            status.contains("Acting now               Agent (MCP)"),
+            "{status}"
+        );
+        assert!(status.contains("No model bound"), "{status}");
+        assert!(!status.contains("private") && !status.contains("scene_revision"));
+
+        let usage = UsageSummary {
+            records: 3,
+            input_tokens: 1200,
+            known_micro_usd: 2500,
+            ..Default::default()
+        };
+        let usage = text(json!(usage));
+        assert!(
+            usage.contains("0.0025 USD") && usage.contains("1200"),
+            "{usage}"
+        );
+        // The range is up to the caller, so an empty one must not say "today".
+        let unused = text(json!(UsageSummary::default()));
+        assert!(unused.starts_with("Records ") && unused.ends_with(" 0"));
+        assert_eq!(text(json!([])), "No recorded runs.");
+        assert_eq!(
+            text(json!("already_connected")),
+            "DeskDive is already registered."
+        );
+
+        for other in [
+            json!("accepted"),
+            json!({"pid": 42}),
+            json!({"status": "issues"}),
+            json!({"status": {"session": "from the future"}}),
+            json!({"recording": {"state": "off"}}),
+        ] {
+            assert!(
+                summary(&other, I18nCatalog::new(Locale::En)).is_none(),
+                "{other}"
+            );
+        }
+    }
+}

@@ -9,7 +9,7 @@ use crate::{
         AppConfig, CredentialsStore, EnvFileStore, HudAnchor, HudStyle, MemoryProfileId,
         QwenRegion, SecretSource, SkinId,
     },
-    control::{ActionPacing, ExecutionMode, PauseCause, SessionState},
+    control::{ActionPacing, ExecutionMode, GrantOwner, PauseCause, SessionState},
     daemon::{
         DaemonIpc, DaemonStatus, IpcRequest, IpcResponse, JobRef, RuntimeSettings,
         RuntimeSettingsPatch, UplinkCapabilities,
@@ -63,7 +63,7 @@ const STILL_NOTICES: [K; 5] = [
     K::StillExportFailed,
     K::StillExportUnavailable,
 ];
-fn mode_keys(m: ExecutionMode) -> (K, K) {
+pub(crate) fn mode_keys(m: ExecutionMode) -> (K, K) {
     match m {
         ExecutionMode::Standard => (K::ModeStandard, K::ModeStdDesc),
         ExecutionMode::Guide => (K::ModeGuide, K::ModeGuideDesc),
@@ -71,7 +71,7 @@ fn mode_keys(m: ExecutionMode) -> (K, K) {
         ExecutionMode::StepConfirm => (K::ModeStepConfirm, K::ModeStepDesc),
     }
 }
-fn pacing_key(p: ActionPacing) -> K {
+pub(crate) fn pacing_key(p: ActionPacing) -> K {
     match p {
         ActionPacing::Calm => K::PacingCalm,
         ActionPacing::Standard => K::PacingStandard,
@@ -84,7 +84,29 @@ fn region_key(r: QwenRegion) -> K {
         QwenRegion::Singapore => K::SetupRegionSg,
     }
 }
-fn state_key(state: SessionState) -> K {
+pub(crate) fn owner_key(owner: Option<GrantOwner>) -> K {
+    match owner {
+        None => K::OwnerNone,
+        Some(GrantOwner::Voice) => K::OwnerVoice,
+        Some(GrantOwner::Cli) => K::OwnerCli,
+        Some(GrantOwner::Tui) => K::OwnerTui,
+        Some(GrantOwner::Mcp) => K::OwnerMcp,
+        Some(GrantOwner::Uplink) => K::OwnerUplink,
+    }
+}
+/// The macOS permissions that the daemon still waits for, by their system names.
+pub(crate) fn missing_access(status: &DaemonStatus) -> Option<String> {
+    let access = status.process.as_ref()?.access?;
+    let missing = [
+        (access.screen_recording, "Screen Recording"),
+        (access.accessibility, "Accessibility"),
+    ]
+    .into_iter()
+    .filter_map(|(allowed, name)| (!allowed).then_some(name))
+    .collect::<Vec<_>>();
+    (!missing.is_empty()).then(|| missing.join(", "))
+}
+pub(crate) fn state_key(state: SessionState) -> K {
     match state {
         SessionState::Ready => K::StatusReady,
         SessionState::Paused => K::StatusPaused,
@@ -236,11 +258,32 @@ impl Ui {
                     Color::Rgb(194, 191, 184),
                     Color::Rgb(255, 182, 156),
                 ],
+                // The background is unknown, so only the terminal's own theme is safe.
+                Palette::Inherit if accent => return style.fg(Color::Cyan),
+                Palette::Inherit if secondary => return style.dim(),
                 Palette::Inherit => return style,
             };
             style = style.fg(colors[if accent { 2 } else { usize::from(secondary) }]);
         }
         style
+    }
+    fn tone(self, inherit: Color, light: Color, dark: Color) -> Style {
+        if self.plain() {
+            return Style::default();
+        }
+        Style::default().fg(match self.display.palette {
+            Palette::Inherit => inherit,
+            Palette::Light => light,
+            Palette::Dark => dark,
+        })
+    }
+    fn warn(self) -> Style {
+        let light = Color::Rgb(134, 84, 0);
+        self.tone(Color::Yellow, light, Color::Rgb(255, 211, 148))
+    }
+    fn fail(self) -> Style {
+        let light = Color::Rgb(172, 32, 32);
+        self.tone(Color::Red, light, Color::Rgb(255, 150, 140))
     }
 }
 
@@ -319,6 +362,17 @@ impl Editor {
         format!("{}_{}", &before[start..], prefix(&after, remaining))
     }
 }
+/// Terminals often copy a line with its line break. Anything else that spans
+/// lines is refused aloud, because dropping it silently looks like a dead key.
+fn paste(editor: Option<&mut Editor>, text: &str) -> Option<K> {
+    let editor = editor?;
+    let text = text.trim_matches(['\r', '\n']);
+    if text.contains(char::is_control) {
+        return Some(K::TuiPasteRejected);
+    }
+    editor.insert(text);
+    None
+}
 fn prefix(s: &str, mut width: usize) -> &str {
     for (i, g) in s.grapheme_indices(true) {
         if g.width() > width {
@@ -352,11 +406,15 @@ struct Rows {
     width: usize,
     lines: Vec<Line<'static>>,
     focus: Option<usize>,
+    accent: Style,
+    quiet: Style,
 }
 impl Rows {
-    fn new(width: usize) -> Self {
+    fn new(width: usize, ui: Ui) -> Self {
         Self {
             width,
+            accent: ui.style(false, true),
+            quiet: ui.style(true, false),
             ..Default::default()
         }
     }
@@ -368,11 +426,31 @@ impl Rows {
             .extend(wrap(text.as_ref(), self.width).into_iter().map(Line::from));
     }
     fn heading(&mut self, text: impl AsRef<str>) {
+        self.styled(text, Style::default().bold())
+    }
+    fn styled(&mut self, text: impl AsRef<str>, style: Style) {
         self.lines.extend(
             wrap(text.as_ref(), self.width)
                 .into_iter()
-                .map(|s| Line::styled(s, Style::default().bold())),
+                .map(|s| Line::styled(s, style)),
         );
+    }
+    /// Labels and values in two columns. A long value continues in its own column.
+    fn table(&mut self, rows: &[(String, String)], label_style: Style) {
+        let column = rows.iter().map(|r| r.0.width()).max().unwrap_or_default() + 3;
+        for (label, value) in rows {
+            for (i, part) in wrap(value, self.width.saturating_sub(column))
+                .into_iter()
+                .enumerate()
+            {
+                let label = if i == 0 { label.as_str() } else { "" };
+                let label = format!("{label}{}", " ".repeat(column - label.width()));
+                self.lines.push(Line::from(vec![
+                    Span::styled(label, label_style),
+                    Span::raw(part),
+                ]))
+            }
+        }
     }
     fn item(&mut self, selected: bool, text: impl AsRef<str>) {
         if selected {
@@ -384,7 +462,7 @@ impl Rows {
         {
             let lead = if selected && i == 0 { "> " } else { "  " };
             let style = if selected {
-                Style::default().bold()
+                self.accent.bold()
             } else {
                 Style::default()
             };
@@ -494,7 +572,7 @@ impl Page {
             ui,
             columns,
             width,
-            body: Rows::new(width),
+            body: Rows::new(width, ui),
             detail: None,
             hints: vec![],
             notice: String::new(),
@@ -507,7 +585,7 @@ impl Page {
             _ => 38,
         };
         self.body.width = list;
-        self.detail = Some(Rows::new(self.width - list - 4));
+        self.detail = Some(Rows::new(self.width - list - 4, self.ui));
     }
     fn menu(&mut self, title: K, choices: impl IntoIterator<Item = String>, selected: usize) {
         self.body.heading(self.ui.text(title));
@@ -551,7 +629,7 @@ impl Page {
             r.x += w - r.width;
             detail.draw(frame, r, &Cell::default(), normal);
         }
-        frame.render_widget(Paragraph::new(notes).style(quiet), rect(y, w, footer - y));
+        frame.render_widget(Paragraph::new(notes).style(normal), rect(y, w, footer - y));
         frame.render_widget(Paragraph::new(keys).style(quiet), rect(footer, w, 1));
     }
 }
@@ -565,6 +643,64 @@ pub fn cost(s: &UsageSummary) -> String {
         s.has_unknown_pricing,
         Display::default().ui(Locale::En),
     )
+}
+/// Seconds to add to UTC at that moment, daylight saving included.
+#[cfg(all(
+    any(target_os = "macos", target_os = "linux"),
+    target_pointer_width = "64"
+))]
+fn utc_offset(ms: u64) -> Option<i64> {
+    use std::ffi::{c_char, c_int, c_long};
+    #[repr(C)]
+    struct Tm {
+        fields: [c_int; 9],
+        gmtoff: c_long,
+        zone: *const c_char,
+    }
+    unsafe extern "C" {
+        fn localtime_r(time: *const i64, out: *mut Tm) -> *mut Tm;
+    }
+    let time = i64::try_from(ms / 1000).ok()?;
+    let mut out = std::mem::MaybeUninit::<Tm>::uninit();
+    // SAFETY: `Tm` matches the layout of Darwin, glibc and musl on 64-bit
+    // targets, and a non-null result means that `out` was filled in.
+    unsafe {
+        if localtime_r(&time, out.as_mut_ptr()).is_null() {
+            return None;
+        }
+        Some(out.assume_init().gmtoff)
+    }
+}
+#[cfg(not(all(
+    any(target_os = "macos", target_os = "linux"),
+    target_pointer_width = "64"
+)))]
+fn utc_offset(_: u64) -> Option<i64> {
+    None
+}
+/// A stored UTC time as a wall clock, and the mark it needs when it is still UTC.
+fn wall_clock(ms: u64, local: bool) -> (u64, &'static str) {
+    match local.then(|| utc_offset(ms)).flatten() {
+        Some(offset) => (ms.saturating_add_signed(offset * 1000), ""),
+        None => (ms, " UTC"),
+    }
+}
+fn date_heading(ms: u64, local: bool) -> String {
+    let (ms, zone) = wall_clock(ms, local);
+    format!("{}{zone}", utc_date(ms))
+}
+pub(crate) fn dated_history_line(record: &HistoryRecord, locale: Locale) -> String {
+    last_run(record, Display::default().ui(locale), true)
+}
+fn last_run(record: &HistoryRecord, ui: Ui, local: bool) -> String {
+    format!(
+        "{}  {}",
+        date_heading(record.timestamp_ms, local),
+        history_line(record, ui, false, local)
+    )
+}
+pub(crate) fn price_text(amount: u64, unknown: bool, locale: Locale) -> String {
+    price(amount, unknown, Display::default().ui(locale))
 }
 fn price(amount: u64, unknown: bool, ui: Ui) -> String {
     let usd = format!("{}.{:06}", amount / 1_000_000, amount % 1_000_000);
@@ -601,12 +737,12 @@ fn outcome(d: HistoryDisposition) -> K {
         Failed => K::ActivityFailed,
     }
 }
-fn history_line(record: &HistoryRecord, ui: Ui, detail: bool) -> String {
+fn history_line(record: &HistoryRecord, ui: Ui, detail: bool, local: bool) -> String {
     let steps = record.steps.steps();
     let result = steps
         .last()
         .map_or_else(|| state_key(record.state), |s| outcome(s.disposition));
-    let secs = record.timestamp_ms / 1000;
+    let secs = wall_clock(record.timestamp_ms, local).0 / 1000;
     let mut time = format!(
         "{:02}:{:02}:{:02}",
         secs / 3600 % 24,
@@ -705,10 +841,11 @@ struct Checks {
     auth: Option<Result<usize, String>>,
 }
 impl Checks {
-    fn lines(&self, ui: Ui) -> Vec<String> {
+    /// Each line, and whether it reports a failure.
+    fn lines(&self, ui: Ui) -> Vec<(String, bool)> {
         let mut lines = vec![];
         if self.running {
-            lines.push(ui.text(K::CheckRunning).into());
+            lines.push((ui.text(K::CheckRunning).into(), false));
         }
         if let Some(report) = self.report {
             for (k, passed) in [
@@ -717,29 +854,27 @@ impl Checks {
                 (K::CheckExclusion, report.capture_excluded),
                 (K::CheckMonitor, report.monitor_healthy),
             ] {
-                lines.push(format!(
-                    "{}   {}",
-                    ui.text(k),
-                    ui.text(if passed {
-                        K::CheckPassed
-                    } else {
-                        K::CheckFailed
-                    })
-                ))
+                let result = if passed {
+                    K::CheckPassed
+                } else {
+                    K::CheckFailed
+                };
+                lines.push((format!("{}   {}", ui.text(k), ui.text(result)), !passed))
             }
         }
         if let Some(k) = self.error {
-            lines.push(ui.text(k).into())
+            lines.push((ui.text(k).into(), true))
         }
         if let Some(result) = &self.auth {
-            lines.push(match result {
+            let line = match result {
                 Ok(n) => ui
                     .text(K::CheckAuthPassed)
                     .replace("{count}", &n.to_string()),
                 Err(name) => ui
                     .text(K::CheckAuthFailed)
                     .replace("{name}", &ui.safe(name)),
-            })
+            };
+            lines.push((line, result.is_err()))
         }
         lines
     }
@@ -763,6 +898,8 @@ pub struct Console {
     activity: Activity,
     system: System,
     scroll: [Scroll; 4],
+    /// Show times in the zone of this computer. Off, they are marked as UTC.
+    local_time: bool,
 }
 impl Console {
     fn ui(&self) -> Ui {
@@ -792,18 +929,15 @@ impl Console {
         for (i, (name, tab)) in names.into_iter().zip(Tab::ALL).enumerate() {
             let active = tab == self.tab;
             let style = if active {
-                Style::default().bold()
+                ui.style(false, true).bold()
             } else {
-                Style::default()
+                ui.style(true, false)
             };
             if i > 0 {
                 line.push_span(gap)
             }
             line.push_span(if active { "[" } else { " " });
-            line.push_span(Span::styled(
-                (i + 1).to_string(),
-                ui.style(false, active).patch(style),
-            ));
+            line.push_span(Span::styled((i + 1).to_string(), style));
             if !name.is_empty() {
                 line.push_span(Span::styled(format!(" {name}"), style))
             }
@@ -864,16 +998,13 @@ impl Console {
         {
             let paused = status.session.state == SessionState::Paused;
             if paused {
-                let mut style = Style::default().bold();
-                if !ui.plain() && matches!(ui.display.palette, Palette::Dark) {
-                    style = style.fg(Color::Rgb(255, 211, 148));
-                }
                 let label = if t(K::StatusPaused).width() + 3 <= body.width {
                     t(K::StatusPaused)
                 } else {
                     t(K::StatusPausedShort)
                 };
-                body.lines.push(Line::styled(format!("|| {label}"), style));
+                body.lines
+                    .push(Line::styled(format!("|| {label}"), ui.warn().bold()));
                 if let Some(cause) = status.session.pause_cause
                     && cause != PauseCause::Operator
                 {
@@ -882,36 +1013,47 @@ impl Console {
             } else {
                 body.heading(t(state_key(status.session.state)));
             }
-            let mut jobs = t(K::PanelJobs).replace("{count}", &status.active_jobs.to_string());
-            if let Some(job) = &self.uplink {
-                jobs.push_str("   ");
-                jobs.push_str(&ui.safe(&job.name));
+            if status.active_jobs > 0 || self.uplink.is_some() {
+                let mut jobs = t(K::PanelJobs).replace("{count}", &status.active_jobs.to_string());
+                if let Some(job) = &self.uplink {
+                    jobs.push_str("   ");
+                    jobs.push_str(&ui.safe(&job.name));
+                }
+                body.push(jobs);
             }
-            body.push(jobs);
+            if let Some(names) = missing_access(status) {
+                let text = t(K::LiveNeedsAccess).replace("{names}", &names);
+                body.styled(text, ui.fail())
+            }
             if status.permission_pending {
-                body.push(t(K::CardAgentPerm))
+                body.styled(t(K::CardAgentPerm), ui.warn().bold())
             }
             if let Some(job) = &self.uplink {
                 job.render(body, ui);
             }
             body.blank();
-            body.push(format!(
-                "{}   {}",
-                t(K::LiveActiveRoute),
-                ui.safe(
-                    status
-                        .active_route
-                        .as_deref()
-                        .unwrap_or(t(K::PanelRouteNone))
-                )
-            ));
-            body.push(t(if s.muted {
-                K::PanelMicOff
-            } else {
-                K::PanelMicOn
-            }));
+            let row = |label, value: &str| (t(label).to_owned(), value.to_owned());
+            let route = status.active_route.as_deref();
+            let mut facts = vec![
+                row(K::LiveControl, t(owner_key(status.grant_owner))),
+                row(
+                    K::LiveActiveRoute,
+                    &ui.safe(route.unwrap_or(t(K::PanelRouteNone))),
+                ),
+            ];
+            // Without a speech route there is no microphone to report. A mute
+            // that is on stays visible, so that it can be turned off again.
+            let speech = s.muted || self.models.cfg.routing.speech.provider() != "disabled";
+            if speech {
+                let mic = if s.muted {
+                    K::PanelMicOff
+                } else {
+                    K::PanelMicOn
+                };
+                facts.push(row(K::RoleSpeech, t(mic)));
+            }
             if let Some(state) = status.watch.ui_state() {
-                body.push(format!("{}   {}", t(K::WatchRow), t(state)));
+                facts.push(row(K::WatchRow, t(state)));
             }
             let rec = &status.recording;
             let mut value = rec.ui_status(t);
@@ -921,46 +1063,47 @@ impl Console {
                 value.push_str(if ui.plain() { " / " } else { " · " });
                 value.push_str(&ui.safe(dir));
             }
-            body.push(format!("{}   {value}", t(K::RecRow)));
+            facts.push(row(K::RecRow, &value));
+            body.table(&facts, body.quiet);
             if let Some(reason) = rec.ui_notice() {
                 page.notice = t(reason).into();
             }
             body.blank();
-            for (k, label) in [
+            let mut actions = vec![
                 if paused {
                     ("r", K::BtnResume)
                 } else {
                     ("p", K::BtnPause)
                 },
-                (
-                    "u",
-                    if s.muted {
-                        K::PanelMicUnmute
-                    } else {
-                        K::PanelMicMute
-                    },
-                ),
                 ("x", K::BtnStop),
-                ("m", K::PanelMode),
-                ("c", K::PanelPacing),
-            ] {
-                let value = match k {
-                    "m" => t(mode_keys(s.mode).0),
-                    "c" => t(pacing_key(s.pacing)),
-                    _ => "",
+            ];
+            if speech {
+                let label = if s.muted {
+                    K::PanelMicUnmute
+                } else {
+                    K::PanelMicMute
                 };
-                body.push(format!("[{k}] {}    {value}", t(label)))
+                actions.push(("u", label));
             }
             if rec.state != RecordingState::Unavailable {
-                body.push(format!(
-                    "[v] {}",
-                    t(if rec.is_active() {
-                        K::RecStop
-                    } else {
-                        K::RecStart
-                    })
-                ));
+                let label = if rec.is_active() {
+                    K::RecStop
+                } else {
+                    K::RecStart
+                };
+                actions.push(("v", label));
             }
+            for (k, label) in actions {
+                body.push(format!("[{k}] {}", t(label)))
+            }
+            let setting = |k, label, value| (format!("[{k}] {}", t(label)), t(value).to_owned());
+            body.table(
+                &[
+                    setting("m", K::PanelMode, mode_keys(s.mode).0),
+                    setting("c", K::PanelPacing, pacing_key(s.pacing)),
+                ],
+                Style::default(),
+            );
         } else {
             match self.connection {
                 Connection::Stopped => {
@@ -969,7 +1112,7 @@ impl Console {
                 }
                 Connection::Starting => body.heading(t(K::LiveStarting)),
                 Connection::Unavailable(error) => {
-                    body.heading(t(error));
+                    body.styled(t(error), ui.fail().bold());
                     body.push(format!("[r] {}", t(K::TuiRetry)));
                 }
                 _ => body.heading(t(K::LiveChecking)),
@@ -982,13 +1125,15 @@ impl Console {
             } else {
                 K::LiveStartingSettings
             }));
-            body.push(format!("{}    {}", t(K::PanelMode), t(mode_keys(s.mode).0)));
-            body.push(format!(
-                "{}    {}",
-                t(K::PanelPacing),
-                t(pacing_key(s.pacing))
-            ));
-            body.push(format!("{}    {}", t(K::RecRow), t(K::RecUnavailable)));
+            let row = |label, value| (t(label).to_owned(), t(value).to_owned());
+            body.table(
+                &[
+                    row(K::PanelMode, mode_keys(s.mode).0),
+                    row(K::PanelPacing, pacing_key(s.pacing)),
+                    row(K::RecRow, K::RecUnavailable),
+                ],
+                body.quiet,
+            );
             body.blank();
             body.heading(t(K::LiveSavedRoute));
             self.models.saved_route(ui, body);
@@ -1000,7 +1145,7 @@ impl Console {
         } else {
             self.history.first().map_or_else(
                 || t(K::ActivityNoHistory).into(),
-                |r| history_line(r, ui, false),
+                |r| last_run(r, ui, self.local_time),
             )
         });
         if let Some((key, i)) = self.system.picker {
@@ -1084,8 +1229,8 @@ impl Console {
         } else if self.activity.detail
             && let Some(record) = self.history.get(self.activity.selected)
         {
-            body.heading(utc_date(record.timestamp_ms));
-            body.push(history_line(record, ui, true));
+            body.heading(date_heading(record.timestamp_ms, self.local_time));
+            body.push(history_line(record, ui, true, self.local_time));
             body.blank();
             for (i, step) in record.steps.steps().iter().enumerate() {
                 use HistoryAction::*;
@@ -1131,12 +1276,15 @@ impl Console {
         } else {
             let mut previous = None;
             for (i, record) in self.history.iter().enumerate() {
-                let day = record.timestamp_ms / 86_400_000;
-                if previous != Some(day) {
-                    body.heading(utc_date(record.timestamp_ms));
+                let day = date_heading(record.timestamp_ms, self.local_time);
+                if previous.as_ref() != Some(&day) {
+                    body.heading(&day);
                     previous = Some(day)
                 }
-                body.item(i == self.activity.selected, history_line(record, ui, false))
+                body.item(
+                    i == self.activity.selected,
+                    history_line(record, ui, false, self.local_time),
+                )
             }
             page.hints.push(("Enter", K::TuiDetails))
         }
@@ -1146,4 +1294,23 @@ impl Console {
         }
         base
     }
+}
+
+#[cfg(all(
+    test,
+    any(target_os = "macos", target_os = "linux"),
+    target_pointer_width = "64"
+))]
+#[test]
+fn local_times_use_the_zone_of_this_computer_and_utc_is_marked() {
+    let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_millis() as u64;
+    let date = std::process::Command::new("date").arg("+%z").output();
+    let zone: i64 = String::from_utf8(date.unwrap().stdout)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert_eq!(utc_offset(now), Some((zone / 100 * 60 + zone % 100) * 60));
+    assert_eq!(wall_clock(0, false), (0, " UTC"));
+    assert_eq!(wall_clock(now, true).1, "");
 }

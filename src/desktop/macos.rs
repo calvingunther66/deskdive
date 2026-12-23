@@ -167,7 +167,7 @@ fn event_error(_: ()) -> DesktopError {
 fn require_permission(granted: bool, setting: &str) -> Result<(), DesktopError> {
     if !granted {
         return Err(DesktopError::Unavailable(format!(
-            "Enable {setting} for the app running DeskDive in System Settings > Privacy & Security, then reopen the app"
+            "Allow {setting} for deskdive, or for the app that started it, in System Settings > Privacy & Security, then try again"
         )));
     }
     Ok(())
@@ -208,7 +208,8 @@ pub(crate) fn accessibility_allowed() -> bool {
 }
 
 fn check_access() -> Result<(), DesktopError> {
-    require_permission(unsafe { CGPreflightPostEventAccess() }, "Accessibility")
+    require_permission(unsafe { CGPreflightPostEventAccess() }, "Accessibility")?;
+    screen::session_ready()
 }
 
 use protected::ProtectedEntryReason::QueryFailed;
@@ -330,7 +331,8 @@ impl OwnedCF {
 
     fn focused_control(
         &self,
-        foreground: &Foreground<Self>,
+        pid: i32,
+        window: &Self,
     ) -> Result<Option<Self>, ProtectedEntryReason> {
         let Some(control) = self.attribute(c"AXFocusedUIElement")? else {
             return Ok(None);
@@ -342,15 +344,14 @@ impl OwnedCF {
             role.as_deref(),
             subrole.as_ref().map(|s| s.as_deref()).map_err(|e| *e),
         )?;
-        if control.pid()? != foreground.pid
-            || control.required_element(c"AXWindow")? != foreground.window
-        {
+        if control.pid()? != pid || control.required_element(c"AXWindow")? != *window {
             return Err(QueryFailed);
         }
         Ok(Some(control))
     }
 
-    fn foreground(&self) -> Result<(Self, Foreground<Self>), ProtectedEntryReason> {
+    /// The focused application, its process and its focused window.
+    fn focused_window(&self) -> Result<(Self, i32, Self), ProtectedEntryReason> {
         let (status, value) = self.copy_attribute(c"AXFocusedApplication")?;
         let app = protected::ax_focused_application(status, value)?.element()?;
         let pid = app.pid()?;
@@ -358,6 +359,27 @@ impl OwnedCF {
         if window.pid()? != pid {
             return Err(QueryFailed);
         }
+        Ok((app, pid, window))
+    }
+
+    /// Both views of the focus agree on one ordinary control in the focused
+    /// window. The slow window list is read once, after the focus settled.
+    fn focus_is_clear(&self) -> Result<bool, ProtectedEntryReason> {
+        let (app, pid, window) = self.focused_window()?;
+        let system_focus = self.focused_control(pid, &window)?;
+        let app_focus = app.focused_control(pid, &window)?;
+        let (_, after) = self.foreground()?;
+        Ok(pid > 0
+            && system_focus.is_some()
+            && system_focus == app_focus
+            && after.pid == pid
+            && after.window == window
+            && after.window_id != 0
+            && !after.application.trim().is_empty())
+    }
+
+    fn foreground(&self) -> Result<(Self, Foreground<Self>), ProtectedEntryReason> {
+        let (app, pid, window) = self.focused_window()?;
         let (application, window_id) = window.quartz_identity(pid)?;
         Ok((
             app,
@@ -460,9 +482,14 @@ fn entry_evidence() -> TextEntryEvidence {
             return Err(QueryFailed);
         }
         let system = OwnedCF(system).element()?;
+        // Typing asks before every character, so keep the usual answer cheap.
+        if system.focus_is_clear() == Ok(true) {
+            trust()?;
+            return Ok(TextEntryEvidence::Clear);
+        }
         let (app, before) = system.foreground()?;
-        let system_focus = system.focused_control(&before);
-        let app_focus = app.focused_control(&before);
+        let system_focus = system.focused_control(before.pid, &before.window);
+        let app_focus = app.focused_control(before.pid, &before.window);
         let (_, after) = system.foreground()?;
         trust()?;
         Ok(protected::merge_focus(
@@ -534,6 +561,12 @@ fn modifier(code: u16) -> Flags {
         KeyCode::CAPS_LOCK => Flags::CGEventFlagAlphaShift,
         _ => Flags::empty(),
     }
+}
+
+/// Quartz marks arrows, function and navigation keys when it creates the event,
+/// and system shortcuts such as Control-Left match on those marks.
+fn key_flags(created: Flags, held: Flags) -> Flags {
+    (created & (Flags::CGEventFlagNumericPad | Flags::CGEventFlagSecondaryFn)) | held
 }
 
 fn keycode(key: &str) -> Result<u16, DesktopError> {
@@ -698,7 +731,7 @@ impl Driver for MacDesktop {
         (x, y): (i32, i32),
     ) -> Result<(), DesktopError> {
         // Quartz can report the previous cursor position while a posted move
-        // is still in flight. Drag edges already have resolved locations.
+        // is still in flight. Clicks and drags already have resolved locations.
         self.post_button(button, pressed, self.pointer_location(x, y)?)
     }
 
@@ -752,11 +785,13 @@ impl Driver for MacDesktop {
             CGEvent::new_keyboard_event(source(pressed)?, code, pressed).map_err(event_error)?;
         let mut state = self.input.lock().unwrap();
         let flag = modifier(code);
-        if !flag.is_empty() {
+        if flag.is_empty() {
+            event.set_flags(key_flags(event.get_flags(), state.flags));
+        } else {
             state.flags.set(flag, pressed);
             event.set_type(Event::FlagsChanged);
+            event.set_flags(state.flags);
         }
-        event.set_flags(state.flags);
         post(&event);
         Ok(())
     }
@@ -918,6 +953,23 @@ mod tests {
         }));
         state.publish(None);
         assert!(!state.post_capture_covered(before));
+    }
+
+    #[test]
+    fn arrow_and_function_keys_keep_their_quartz_marks_under_modifiers() {
+        // Construct in memory only. Nothing is posted.
+        let flags = |key| {
+            let device = CGEventSource::new(Source::Private).unwrap();
+            let event = CGEvent::new_keyboard_event(device, keycode(key).unwrap(), true).unwrap();
+            key_flags(event.get_flags(), Flags::CGEventFlagControl)
+        };
+        let marks = Flags::CGEventFlagNumericPad | Flags::CGEventFlagSecondaryFn;
+        assert_eq!(flags("Left"), Flags::CGEventFlagControl | marks);
+        assert_eq!(
+            flags("F11"),
+            Flags::CGEventFlagControl | Flags::CGEventFlagSecondaryFn
+        );
+        assert_eq!(flags("a"), Flags::CGEventFlagControl);
     }
 
     #[test]

@@ -128,6 +128,9 @@ impl Decider for CompositeDecider {
             }
         })
     }
+    fn risk_needs_screen(&self, update: &Update) -> bool {
+        self.remote.is_some() || self.local.risk_needs_screen(update)
+    }
     fn rerank_candidates(&self, ctx: Ctx, input: RerankInput) -> Decision<RerankVerdict> {
         let local = self.local.rerank_candidates(ctx.clone(), input.clone());
         let remote = self.remote.clone();

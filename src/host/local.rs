@@ -1,12 +1,12 @@
 use futures::future::BoxFuture;
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicU64, Ordering},
 };
 
 use super::{
     Host, HostError, HostObservation, ObserveResult, ObserveToken, Rejection, SubmissionOutcome,
-    observation::crop,
+    observation::{crop, shrink},
 };
 use crate::{
     control::{
@@ -21,7 +21,12 @@ pub struct LocalHost {
     control: ControlHandle,
     jpeg_encodes: Arc<AtomicU64>,
     monitor_id: Option<String>,
+    client: Arc<Mutex<Option<String>>>,
 }
+
+/// Long edge of an image returned with an action. Clients scale larger ones
+/// down anyway, after paying to receive them.
+pub const RETURNED_EDGE: u32 = 1456;
 
 impl LocalHost {
     pub fn new(control: ControlHandle) -> Self {
@@ -29,7 +34,13 @@ impl LocalHost {
             control,
             jpeg_encodes: Default::default(),
             monitor_id: None,
+            client: Default::default(),
         }
+    }
+
+    /// Who asked last, in the client's own words.
+    pub fn client(&self) -> Option<String> {
+        self.client.lock().unwrap().clone()
     }
 
     /// Actual JPEG encoder invocations across clones of this host.
@@ -66,6 +77,14 @@ impl LocalHost {
 }
 
 impl Host for LocalHost {
+    fn identify(&self, client: &str) -> bool {
+        let label = super::client_label(client);
+        let mut current = self.client.lock().unwrap();
+        let changed = *current != label;
+        *current = label;
+        changed
+    }
+
     fn status(&self) -> BoxFuture<'_, Result<ControlStatus, HostError>> {
         Box::pin(async move { Ok(self.control.client_status().await?.0) })
     }
@@ -92,20 +111,24 @@ impl Host for LocalHost {
     ) -> BoxFuture<'_, Result<ObserveResult, HostError>> {
         Box::pin(async move {
             request.monitor_id = request.monitor_id.or_else(|| self.monitor_id.clone());
-            let mut capture = request.clone();
-            if roi.is_some() {
-                // The action frame remains the full display. Resize only after cropping.
-                capture.max_size = None;
-            }
+            // The action frame remains the full display. Resize only the copy
+            // that is sent, so later pixel checks compare native frames.
+            let capture = CaptureRequest {
+                max_size: None,
+                ..request.clone()
+            };
             let obs = self.capture(capture, roi).await?;
             let encodes = self.jpeg_encodes.clone();
             tokio::task::spawn_blocking(move || {
-                let cropped = roi.map(|r| crop(&obs.frame, obs.bounds, r, request.max_size));
+                let viewport = match roi {
+                    Some(roi) => Some(crop(&obs.frame, obs.bounds, roi, request.max_size)),
+                    None => request.max_size.and_then(|max| shrink(&obs.frame, max)),
+                };
                 let token = ObserveToken::from_frame(
                     &obs,
                     request,
                     roi,
-                    cropped.as_ref().unwrap_or(&obs.frame),
+                    viewport.as_ref().unwrap_or(&obs.frame),
                 );
                 if since.as_ref() == Some(&token) {
                     return Ok(ObserveResult::Unchanged {
@@ -117,7 +140,7 @@ impl Host for LocalHost {
                         digest: token.raw_digest,
                     });
                 }
-                let mut full = encode(obs, cropped, &encodes)?;
+                let mut full = encode(obs, viewport, &encodes)?;
                 full.attach_token(&token)?;
                 Ok(ObserveResult::Full(full))
             })
@@ -194,10 +217,13 @@ impl Host for LocalHost {
                 && frame.frame.len() <= FRAME_HISTORY_BYTES
             {
                 let encodes = self.jpeg_encodes.clone();
-                tokio::task::spawn_blocking(move || encode(frame, None, &encodes))
-                    .await
-                    .ok()
-                    .and_then(Result::ok)
+                tokio::task::spawn_blocking(move || {
+                    let small = shrink(&frame.frame, (RETURNED_EDGE, RETURNED_EDGE));
+                    encode(frame, small, &encodes)
+                })
+                .await
+                .ok()
+                .and_then(Result::ok)
             } else {
                 None
             };
@@ -232,11 +258,11 @@ impl Host for LocalHost {
 
 fn encode(
     obs: Observation,
-    cropped: Option<image::RgbaImage>,
+    viewport: Option<image::RgbaImage>,
     encodes: &AtomicU64,
 ) -> Result<HostObservation, HostError> {
     encodes.fetch_add(1, Ordering::Relaxed);
-    let image = deskdive_raster::encode_screen_jpeg(cropped.as_ref().unwrap_or(&obs.frame))
+    let image = deskdive_raster::encode_screen_jpeg(viewport.as_ref().unwrap_or(&obs.frame))
         .map_err(|e| HostError::Unavailable(e.to_string()))?;
     Ok(HostObservation {
         observation_id: obs.observation_id,

@@ -4,7 +4,7 @@ DeskDive aims to remain usable across keyboard-only terminals, assistive environ
 
 ## Keyboard navigation and pointing alternatives
 
-- The terminal console (`deskdive ui`) is fully operable from the keyboard (`1`-`4` or `Tab` to switch views, arrow keys and Vim-style navigation within lists, `Enter` to activate, `Esc` to back out, `q` to quit).
+- The terminal console (`deskdive ui`) is fully operable from the keyboard (`1`-`4` or `Tab` to switch views, arrow keys, `Home`/`End` and `Page Up`/`Page Down` within lists, `Enter` to activate, `Esc` to back out, `q` to quit).
 - All 19 CLI subcommands work non-interactively over stdin/stdout with `--json` output, and `deskdive run --text-only --headless` operates without voice input or floating desktop overlays.
 - The ordinary HUD Pill starts at the top center until you reposition it. `[ui] hud_anchor` or `--hud-anchor` sets the docking anchor when the Pill is docked or dragged.
 - Native backends disable keyboard confirmation shortcuts. To approve, click `Confirm` directly with the pointer. Press `Esc` to cancel a confirmation or pause automation. Press `Esc` twice in quick succession for an immediate emergency Stop.

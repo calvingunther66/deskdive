@@ -524,6 +524,105 @@ async fn recording_notifications_reuse_the_panel_until_a_settings_change() {
 }
 
 #[tokio::test]
+async fn a_desktop_failure_reaches_the_client_with_its_reason() {
+    let dir = tempfile::tempdir().unwrap();
+    let desktop = Arc::new(support::Harness::default());
+    let server = DaemonServer::new(
+        desktop.start().await,
+        Arc::new(FakeOverlay::new()),
+        dir.path().join("config.toml"),
+        &AppConfig::default(),
+        JsonlLedger::new(dir.path().join("ledger")).unwrap(),
+    )
+    .unwrap();
+    desktop
+        .fail_capture
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(
+        server
+            .request(IpcRequest::Observe(Default::default()))
+            .await,
+        IpcResponse::Error {
+            code: "control_unavailable".into(),
+            message: "missing monitor".into()
+        }
+    );
+}
+
+#[tokio::test]
+async fn a_stopped_session_leaves_a_mark_until_a_person_allows_more() {
+    let dir = tempfile::tempdir().unwrap();
+    let hold = dir.path().join("stopped");
+    let server = resident(dir.path()).await.with_hold(hold.clone());
+    let background = server.run_background();
+    let marked = |expected| {
+        let hold = hold.clone();
+        async move {
+            tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                while hold.exists() != expected {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap()
+        }
+    };
+    assert!(!hold.exists());
+    for stop in [IpcRequest::Pause, IpcRequest::Stop] {
+        assert_eq!(server.request(stop).await, IpcResponse::Accepted);
+        marked(true).await;
+        assert_eq!(
+            server.request(IpcRequest::Resume).await,
+            IpcResponse::Accepted
+        );
+        marked(false).await;
+    }
+    server.request(IpcRequest::Shutdown).await;
+    assert!(hold.exists());
+    server.cancellation_token().cancel();
+    background.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn state_changes_publish_at_once_and_read_saved_data_after_they_settle() {
+    if !isolated_home("state_changes_publish_at_once_and_read_saved_data_after_they_settle") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (tx, mut panels) = watch::channel(QuickPanel::default());
+    let server = DaemonServer::new_with_options(
+        Arc::new(support::Harness::default()).start().await,
+        Arc::new(FakeOverlay::new()),
+        dir.path().join("config.toml"),
+        &AppConfig::default(),
+        Arc::new(JsonlLedger::new(dir.path().join("ledger")).unwrap()),
+        None,
+        Some(Arc::new(Tray(tx))),
+        None,
+        None,
+    )
+    .unwrap();
+    let background = server.run_background();
+    panels.changed().await.unwrap();
+    let skin = deskdive::config::default_config_dir()
+        .unwrap()
+        .join("skins/testpack");
+    std::fs::create_dir_all(&skin).unwrap();
+    std::fs::write(skin.join("skin.toml"), "").unwrap();
+    let listed = |p: &QuickPanel| p.available_skins.iter().any(|s| s.as_str() == "testpack");
+    server.request(IpcRequest::Pause).await;
+    let paused = panels
+        .wait_for(|p| p.session_state == Some(deskdive::control::SessionState::Paused))
+        .await
+        .unwrap()
+        .clone();
+    assert!(!listed(&paused), "a state change does not read the disk");
+    panels.wait_for(listed).await.unwrap();
+    server.cancellation_token().cancel();
+    background.await.unwrap();
+}
+
+#[tokio::test]
 async fn recording_ipc_and_panel_share_one_optional_controller() {
     let dir = tempfile::tempdir().unwrap();
     let server = resident(dir.path()).await;

@@ -1,4 +1,7 @@
-use std::io::{self, BufRead, IsTerminal, Write};
+use std::{
+    io::{self, BufRead, IsTerminal, Write},
+    ops::ControlFlow,
+};
 
 use deskdive::{
     control::{CommandOutcome, ControlError, ControlHandle, SessionEvent, SessionState},
@@ -186,10 +189,25 @@ async fn show_attached(host: &IpcHost) -> Result<(), Error> {
 /// IPC v2 returns a terminal acknowledgement per prompt. Closing the console
 /// detaches without stopping the resident session.
 pub async fn attached(host: &IpcHost, prompt: Option<String>) -> Result<(), Error> {
-    let mut lines = console()?;
-    let mut first = prompt;
+    let interactive = io::stdin().is_terminal();
+    let lines = console()?;
+    if interactive {
+        eprintln!("Type a command, /pause, /resume or /stop. quit leaves the session running.");
+        eprintln!("{HINT_DOUBLE_ESC}.");
+    }
     show_attached(host).await?;
+    converse(host, prompt, lines, interactive).await
+}
+
+async fn converse(
+    host: &IpcHost,
+    mut first: Option<String>,
+    mut lines: mpsc::Receiver<io::Result<String>>,
+    interactive: bool,
+) -> Result<(), Error> {
     loop {
+        // Scripts read the exit code, so only a typed line may fail and go on.
+        let typed = first.is_none() && interactive;
         let line = match first.take() {
             Some(prompt) => prompt,
             None => match lines.recv().await {
@@ -197,32 +215,105 @@ pub async fn attached(host: &IpcHost, prompt: Option<String>) -> Result<(), Erro
                 None => return Ok(()),
             },
         };
-        match line.trim() {
-            "" => continue,
-            "/quit" => return Ok(()),
-            text if text.eq_ignore_ascii_case("quit") => return Ok(()),
-            "/stop" => return Ok(host.stop().await?),
-            "/pause" => host.pause().await?,
-            "/resume" => host.resume().await?,
-            "/reconnect" => return Err("Reconnect the monitor at the resident desktop".into()),
-            _ => {
-                let outcome = host.command(IpcRequest::Prompt { text: line }).await;
-                let status = show_attached(host).await;
-                match outcome? {
-                    Some(CommandOutcome::Failed) => return Err("Command failed".into()),
-                    Some(CommandOutcome::Cancelled | CommandOutcome::Stopped) => {
-                        return Err("Command cancelled".into());
-                    }
-                    Some(CommandOutcome::Planned) => eprintln!("Planned"),
-                    Some(CommandOutcome::AppliedUnverified) => {
-                        eprintln!("Applied without verification")
-                    }
-                    Some(CommandOutcome::Completed) | None => {}
-                }
-                status?;
-                continue;
+        match attached_line(host, line).await {
+            Ok(ControlFlow::Break(())) => return Ok(()),
+            Ok(ControlFlow::Continue(())) => {}
+            Err(error) if typed => {
+                eprintln!("{error}");
+                // Without a daemon no later line can work either.
+                host.daemon_status().await?;
             }
+            Err(error) => return Err(error),
         }
-        show_attached(host).await?;
+    }
+}
+
+async fn attached_line(host: &IpcHost, line: String) -> Result<ControlFlow<()>, Error> {
+    match line.trim() {
+        "" => return Ok(ControlFlow::Continue(())),
+        "/quit" => return Ok(ControlFlow::Break(())),
+        text if text.eq_ignore_ascii_case("quit") => return Ok(ControlFlow::Break(())),
+        "/stop" => {
+            host.stop().await?;
+            return Ok(ControlFlow::Break(()));
+        }
+        "/pause" => host.pause().await?,
+        "/resume" => host.resume().await?,
+        "/reconnect" => return Err("Reconnect the monitor at the resident desktop".into()),
+        _ => {
+            let outcome = host.command(IpcRequest::Prompt { text: line }).await;
+            let status = show_attached(host).await;
+            match outcome? {
+                Some(CommandOutcome::Failed) => return Err("Command failed".into()),
+                Some(CommandOutcome::Cancelled | CommandOutcome::Stopped) => {
+                    return Err("Command cancelled".into());
+                }
+                Some(CommandOutcome::Planned) => eprintln!("Planned"),
+                Some(CommandOutcome::AppliedUnverified) => {
+                    eprintln!("Applied without verification")
+                }
+                Some(CommandOutcome::Completed) | None => {}
+            }
+            status?;
+            return Ok(ControlFlow::Continue(()));
+        }
+    }
+    show_attached(host).await?;
+    Ok(ControlFlow::Continue(()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use deskdive::daemon::{DaemonIpc, IpcResponse};
+    use futures::future::BoxFuture;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    /// Fails every prompt, and counts them.
+    #[derive(Default)]
+    struct Failing(AtomicUsize);
+    impl DaemonIpc for Failing {
+        fn request(&self, request: IpcRequest) -> BoxFuture<'_, io::Result<IpcResponse>> {
+            let reply = if matches!(request, IpcRequest::Prompt { .. }) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                IpcResponse::CommandOutcome(CommandOutcome::Failed)
+            } else {
+                serde_json::from_value(serde_json::json!({"status": {
+                    "session": {"state":"ready", "session_id":"test", "generation_id":1,
+                                "scene_revision":0, "next_seq":1},
+                    "settings": {},
+                    "instance": {"pid": 1, "nonce": uuid::Uuid::nil(), "protocol_version": 2},
+                }}))
+                .unwrap()
+            };
+            Box::pin(async { Ok(reply) })
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_typed_command_may_fail_without_ending_the_console() {
+        for (prompt, interactive, sent, ok) in [
+            (None, true, 2, true),
+            (None, false, 1, false),
+            (Some("first"), true, 1, false),
+        ] {
+            let ipc = Arc::new(Failing::default());
+            let host = IpcHost::new(ipc.clone());
+            let (tx, rx) = mpsc::channel(2);
+            for line in ["open notes", "try again"] {
+                tx.send(Ok(line.to_owned())).await.unwrap();
+            }
+            drop(tx);
+            let result = converse(&host, prompt.map(str::to_owned), rx, interactive).await;
+            assert_eq!(result.is_ok(), ok, "{prompt:?} {interactive}");
+            assert_eq!(
+                ipc.0.load(Ordering::SeqCst),
+                sent,
+                "{prompt:?} {interactive}"
+            );
+        }
     }
 }

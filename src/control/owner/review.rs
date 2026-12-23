@@ -113,10 +113,12 @@ impl Owner {
             self.finish_step(reply, None, Ok(self.nack("Execution authority expired")));
             return;
         }
-        let application = if let Some(TextEntryEvidence::UnknownFocus {
-            application,
-            window_id,
-        }) = &entry
+        let application = if let Some(
+            focus @ TextEntryEvidence::UnknownFocus {
+                application,
+                window_id,
+            },
+        ) = &entry
         {
             if self.config.unknown_text_focus != UnknownTextFocus::Confirm
                 || application.trim().is_empty()
@@ -126,7 +128,7 @@ impl Owner {
                 self.finish_step(
                     reply,
                     None,
-                    Ok(ResultMsg::Failed("Text entry blocked".into())),
+                    Ok(ResultMsg::Failed(admission::entry_blocked(focus).into())),
                 );
                 return;
             }
@@ -137,6 +139,7 @@ impl Owner {
         self.review_ctrl = false;
         self.status.state = Reviewing;
         self.status.review_id = Some(review_id);
+        self.status.last_review = None;
         let original_bounds = if reply.caller.is_some() {
             self.client_observation.as_ref().or(self.last.as_ref())
         } else {
@@ -236,6 +239,18 @@ impl Owner {
         result: Result<ResultMsg, ControlError>,
     ) {
         self.finalize_active_step(&result);
+        self.status.last_review = Some(LastReview {
+            id: approval.review_id(),
+            result: match &result {
+                Ok(
+                    ResultMsg::Executed { .. }
+                    | ResultMsg::Verified(_)
+                    | ResultMsg::AppliedUnverified { .. }
+                    | ResultMsg::StillExported { .. },
+                ) => ReviewResult::Applied,
+                _ => ReviewResult::Failed,
+            },
+        });
         let outcome_result = result.map_err(Arc::new);
         // The original submitter has already received its Nack. The brain and
         // instant command consume the same message as an unreviewed action.
